@@ -66,7 +66,7 @@ def main():
         else:
             diff_bytes = subprocess.check_output(["git", "diff", f"origin/{base_ref}...HEAD", "--"])
         diff_output = diff_bytes.decode("utf-8", errors="replace")
-    except Exception as e:
+    except (subprocess.CalledProcessError, ValueError, OSError) as e:
         print(f"::error::Failed to extract git diff: {e}")
         sys.exit(1)
 
