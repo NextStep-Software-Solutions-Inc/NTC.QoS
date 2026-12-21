@@ -53,10 +53,10 @@ def main():
     try:
         subprocess.run(["git", "fetch", "--", "origin", base_ref], check=True)
         if head_sha and pr_number:
-            subprocess.run(["git", "fetch", "--depth=1", "--", "origin", f"pull/{pr_number}/head"], check=True)
+            subprocess.run(["git", "fetch", "--", "origin", f"pull/{pr_number}/head"], check=True)
             fetched_sha = subprocess.check_output(["git", "rev-parse", "FETCH_HEAD"], text=True).strip()
             if fetched_sha.lower() != head_sha.lower():
-                subprocess.run(["git", "fetch", "--depth=1", "--", "origin", head_sha], check=True)
+                subprocess.run(["git", "fetch", "--", "origin", head_sha], check=True)
                 fetched_sha = subprocess.check_output(["git", "rev-parse", "FETCH_HEAD"], text=True).strip()
                 if fetched_sha.lower() != head_sha.lower():
                     raise ValueError(
