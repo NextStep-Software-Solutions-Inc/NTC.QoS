@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using NTC.QoS.Domain.Constants;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using NTC.QoS.Application.Features.User.Requests;
 using NTC.QoS.Application.Features.UserRegion.Requests;
@@ -17,25 +19,34 @@ namespace NTC.QoS.Application.Services;
 /// </summary>
 public class UserProvisioningService : IUserProvisioningService
 {
+    private const string ReconcileCooldownKeyPrefix = "user_invite_reconcile_cooldown:";
+    private static readonly TimeSpan ReconcileCooldown = TimeSpan.FromMinutes(15);
+    private static readonly ConcurrentDictionary<string, byte> InFlightReconciliations = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly IMediator _mediator;
     private readonly IClerkUserService _clerkUserService;
     private readonly IUserRepository? _userRepository;
     private readonly IUserRegionRepository? _userRegionRepository;
     private readonly ILogger<UserProvisioningService> _logger;
+    private readonly IMemoryCache? _memoryCache;
 
     public UserProvisioningService(
         IMediator mediator,
         IClerkUserService clerkUserService,
         ILogger<UserProvisioningService> logger,
         IUserRepository? userRepository = null,
-        IUserRegionRepository? userRegionRepository = null)
+        IUserRegionRepository? userRegionRepository = null,
+        IMemoryCache? memoryCache = null)
     {
         _mediator = mediator;
         _clerkUserService = clerkUserService;
         _logger = logger;
         _userRepository = userRepository;
         _userRegionRepository = userRegionRepository;
+        _memoryCache = memoryCache;
     }
+
+    private static string GetReconcileCooldownKey(string authUserId) => $"{ReconcileCooldownKeyPrefix}{authUserId}";
 
     public async Task<ApiResponse<UserDto>> EnsureUserExistsAsync(string authUserId, CancellationToken cancellationToken = default)
     {
@@ -287,6 +298,8 @@ public class UserProvisioningService : IUserProvisioningService
             };
         }
 
+        _memoryCache?.Remove(GetReconcileCooldownKey(userData.Id));
+
         string? matchedInvitationId = null;
         UserDto? existingWebhookUser = null;
         if (_userRepository != null)
@@ -481,7 +494,13 @@ public class UserProvisioningService : IUserProvisioningService
 
     private async Task ReconcileUserInvitationAsync(UserDto existingUser, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrEmpty(existingUser.Email))
+        if (string.IsNullOrEmpty(existingUser.Email) || string.IsNullOrWhiteSpace(existingUser.AuthUserId))
+        {
+            return;
+        }
+
+        var cooldownKey = GetReconcileCooldownKey(existingUser.AuthUserId);
+        if (_memoryCache != null && _memoryCache.TryGetValue(cooldownKey, out _))
         {
             return;
         }
@@ -507,6 +526,11 @@ public class UserProvisioningService : IUserProvisioningService
 
         // If user already has assigned regions and does not have the default role, no repair needed
         if (hasRegions && !isDefaultUserRole)
+        {
+            return;
+        }
+
+        if (!InFlightReconciliations.TryAdd(existingUser.AuthUserId, 0))
         {
             return;
         }
@@ -591,6 +615,11 @@ public class UserProvisioningService : IUserProvisioningService
         {
             _logger.LogWarning(ex, "Failed to reconcile invitation metadata for existing user {UserId} (AuthUserId: {AuthUserId}, Email: {Email}): {Message}",
                 existingUser.Id, existingUser.AuthUserId, StringHelper.MaskEmail(existingUser.Email), StringHelper.SanitizeLogMessage(ex.Message));
+        }
+        finally
+        {
+            _memoryCache?.Set(cooldownKey, true, ReconcileCooldown);
+            InFlightReconciliations.TryRemove(existingUser.AuthUserId, out _);
         }
     }
 
