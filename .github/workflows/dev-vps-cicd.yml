@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: ["development"]
 
+permissions:
+  contents: read
+
 env:
   CONTAINER_NAME: qos-api-dev
   IMAGE_NAME: qos-api:dev
@@ -17,7 +20,6 @@ jobs:
   build-and-test:
     name: 🧪 Build & Test (.NET 8)
     runs-on: ubuntu-latest
-    environment: Development
 
     steps:
       - name: Check out code
@@ -113,10 +115,20 @@ jobs:
           passphrase: ${{ secrets.SSH_PASSPHRASE }}
           envs: IMAGE_NAME,CONTAINER_NAME,DB_CONNECTION_STRING,REDIS_CONNECTION_STRING,BLOB_STORAGE_CONNECTION_STRING,CLERK_SECRET_KEY,CLERK_WEBHOOK_SECRET,CLERK_FRONTEND_URL,GOOGLE_AI_API_KEY,DEFAULT_ADMIN_PASSWORD
           script: |
+            set -euo pipefail
+            trap 'rm -f /tmp/qos-api-dev.tar /tmp/docker-compose.dev.yml' EXIT
+
+            # Check available disk space before loading image so we never stop a live container on a full disk
+            AVAIL_MB=$(df -Pm / | awk 'NR==2 {print $4}')
+            if [ "$AVAIL_MB" -lt 1500 ]; then
+              echo "❌ Insufficient disk space on /: ${AVAIL_MB}MB available (need >= 1500MB). Aborting before stopping live container."
+              exit 1
+            fi
+
             DEPLOY_DIR="/opt/docker-stack/${CONTAINER_NAME}"
             mkdir -p "$DEPLOY_DIR"
             
-            # Load new image
+            # Load new image BEFORE stopping the running container
             docker load -i /tmp/qos-api-dev.tar
             rm -f /tmp/qos-api-dev.tar
 
