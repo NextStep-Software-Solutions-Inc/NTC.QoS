@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
@@ -227,6 +228,53 @@ public class MapTilerIngestServiceTests
 
         attempts.Should().Be(1);
         result.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task GetIngestDetailsAsync_RecoversFromHttp429RateLimiting()
+    {
+        var attempts = 0;
+        var handler = new SequenceHttpMessageHandler((_, _) =>
+        {
+            attempts++;
+            if (attempts <= 2)
+            {
+                var rateLimited = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+                rateLimited.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(2));
+                return Task.FromResult(rateLimited);
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    """{"id":"ing-429","state":"processing","progress":60}""",
+                    Encoding.UTF8,
+                    "application/json")
+            });
+        });
+
+        var service = CreateService(handler);
+
+        var result = await service.GetIngestDetailsAsync("ing-429");
+
+        attempts.Should().Be(3);
+        result.Should().NotBeNull();
+        result!.State.Should().Be("processing");
+    }
+
+    [Fact]
+    public void GetRetryAfterDelay_ClampsExcessiveRetryAfterAndHandlesDeltaAndDate()
+    {
+        using var deltaResponse = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+        deltaResponse.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(120));
+        MapTilerIngestService.GetRetryAfterDelay(deltaResponse).Should().Be(TimeSpan.FromSeconds(10));
+
+        using var smallDeltaResponse = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+        smallDeltaResponse.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(3));
+        MapTilerIngestService.GetRetryAfterDelay(smallDeltaResponse).Should().Be(TimeSpan.FromSeconds(3));
+
+        using var noHeaderResponse = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+        MapTilerIngestService.GetRetryAfterDelay(noHeaderResponse).Should().BeNull();
     }
 
     private sealed class SequenceHttpMessageHandler(

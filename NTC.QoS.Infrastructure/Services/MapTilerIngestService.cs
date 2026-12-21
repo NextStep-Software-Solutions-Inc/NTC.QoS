@@ -17,6 +17,7 @@ public class MapTilerIngestService : IMapTilerIngestService
 {
     public const string UploadHttpClientName = "MapTilerUpload";
     private const int MaxTransientRetries = 2;
+    private static readonly TimeSpan MaxRetryAfterDelay = TimeSpan.FromSeconds(10);
 
     private readonly HttpClient _httpClient;
     private readonly IHttpClientFactory? _httpClientFactory;
@@ -299,6 +300,7 @@ public class MapTilerIngestService : IMapTilerIngestService
     {
         for (var attempt = 0; ; attempt++)
         {
+            TimeSpan? serverRetryAfter = null;
             using var request = requestFactory();
             try
             {
@@ -308,6 +310,7 @@ public class MapTilerIngestService : IMapTilerIngestService
                     return response;
                 }
 
+                serverRetryAfter = GetRetryAfterDelay(response);
                 _logger.LogWarning(
                     "MapTiler API returned transient status {StatusCode} on attempt {Attempt}/{MaxAttempts}; retrying",
                     response.StatusCode, attempt + 1, MaxTransientRetries + 1);
@@ -330,10 +333,39 @@ public class MapTilerIngestService : IMapTilerIngestService
 
             if (_retryBaseDelay > TimeSpan.Zero)
             {
-                var delay = TimeSpan.FromMilliseconds(_retryBaseDelay.TotalMilliseconds * Math.Pow(2, attempt));
+                var backoffDelay = TimeSpan.FromMilliseconds(_retryBaseDelay.TotalMilliseconds * Math.Pow(2, attempt));
+                var delay = serverRetryAfter.HasValue && serverRetryAfter.Value > backoffDelay
+                    ? serverRetryAfter.Value
+                    : backoffDelay;
                 await Task.Delay(delay, cancellationToken);
             }
         }
+    }
+
+    internal static TimeSpan? GetRetryAfterDelay(HttpResponseMessage response)
+    {
+        var retryAfter = response.Headers.RetryAfter;
+        if (retryAfter == null)
+        {
+            return null;
+        }
+
+        TimeSpan? candidate = null;
+        if (retryAfter.Delta.HasValue)
+        {
+            candidate = retryAfter.Delta.Value;
+        }
+        else if (retryAfter.Date.HasValue)
+        {
+            candidate = retryAfter.Date.Value - DateTimeOffset.UtcNow;
+        }
+
+        if (!candidate.HasValue || candidate.Value <= TimeSpan.Zero)
+        {
+            return null;
+        }
+
+        return candidate.Value > MaxRetryAfterDelay ? MaxRetryAfterDelay : candidate.Value;
     }
 
     private static bool IsTransientStatusCode(HttpStatusCode statusCode) =>
