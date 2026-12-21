@@ -9,6 +9,9 @@ on:
       - 'v-web-*'
       - 'fe-v*'
 
+permissions:
+  contents: read
+
 env:
   CONTAINER_NAME: qos-fe
   IMAGE_NAME: qos-fe:prod
@@ -71,49 +74,82 @@ jobs:
 
       - name: Execute Remote Frontend Deployment via SSH
         uses: appleboy/ssh-action@v1.2.2
+        env:
+          CONTAINER_NAME: ${{ env.CONTAINER_NAME }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
+          NEXT_PUBLIC_MAPTILER_API_KEY: ${{ secrets.NEXT_PUBLIC_MAPTILER_API_KEY }}
+          NEXT_PUBLIC_MAPTILER_URL: ${{ vars.NEXT_PUBLIC_MAPTILER_URL }}
+          NEXT_PUBLIC_MAPTILER_FIBER_SOURCE_LAYER_ID: ${{ vars.NEXT_PUBLIC_MAPTILER_FIBER_SOURCE_LAYER_ID }}
+          NEXT_PUBLIC_SITE_URL: ${{ vars.NEXT_PUBLIC_SITE_URL }}
+          NEXT_PUBLIC_API_URL: ${{ vars.NEXT_PUBLIC_API_URL }}
         with:
           host: ${{ vars.HOST }}
           username: ${{ vars.USERNAME }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           passphrase: ${{ secrets.SSH_PASSPHRASE }}
+          envs: CONTAINER_NAME,IMAGE_NAME,CLERK_SECRET_KEY,NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY,NEXT_PUBLIC_MAPTILER_API_KEY,NEXT_PUBLIC_MAPTILER_URL,NEXT_PUBLIC_MAPTILER_FIBER_SOURCE_LAYER_ID,NEXT_PUBLIC_SITE_URL,NEXT_PUBLIC_API_URL
           script: |
+            set -euo pipefail
+            trap 'rm -f /tmp/qos-fe.tar' EXIT
+
+            # Check available disk space before loading image so we never stop a live container on a full disk
+            AVAIL_MB=$(df -Pm / | awk 'NR==2 {print $4}')
+            if [ "$AVAIL_MB" -lt 1500 ]; then
+              echo "❌ Insufficient disk space on /: ${AVAIL_MB}MB available (need >= 1500MB). Aborting before stopping live container."
+              exit 1
+            fi
+
             # Create production directory if not exists
-            mkdir -p /opt/docker/qos-fe
-            
-            # Load new image
+            DEPLOY_DIR="/opt/docker/qos-fe"
+            mkdir -p "$DEPLOY_DIR"
+
+            # Load new image BEFORE stopping the running container
             docker load -i /tmp/qos-fe.tar
-            
-            # Clean up temporary tar file immediately
             rm -f /tmp/qos-fe.tar
 
+            # Write runtime environment variables to a restricted env file (avoid secrets in CLI args)
+            ENV_FILE="${DEPLOY_DIR}/.env"
+            (
+              umask 077
+              {
+                printf '%s=%s\n' "NODE_ENV" "production"
+                printf '%s=%s\n' "CLERK_SECRET_KEY" "${CLERK_SECRET_KEY}"
+                printf '%s=%s\n' "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY" "${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY}"
+                printf '%s=%s\n' "NEXT_PUBLIC_MAPTILER_API_KEY" "${NEXT_PUBLIC_MAPTILER_API_KEY}"
+                printf '%s=%s\n' "NEXT_PUBLIC_MAPTILER_URL" "${NEXT_PUBLIC_MAPTILER_URL}"
+                printf '%s=%s\n' "NEXT_PUBLIC_MAPTILER_FIBER_SOURCE_LAYER_ID" "${NEXT_PUBLIC_MAPTILER_FIBER_SOURCE_LAYER_ID}"
+                printf '%s=%s\n' "NEXT_PUBLIC_SITE_URL" "${NEXT_PUBLIC_SITE_URL}"
+                printf '%s=%s\n' "NEXT_PUBLIC_API_URL" "${NEXT_PUBLIC_API_URL}"
+              } > "$ENV_FILE"
+            )
+            chmod 600 "$ENV_FILE"
+
             # Stop and remove existing container if running
-            docker stop ${{ env.CONTAINER_NAME }} 2>/dev/null || true
-            docker rm ${{ env.CONTAINER_NAME }} 2>/dev/null || true
+            docker stop "${CONTAINER_NAME}" 2>/dev/null || true
+            docker rm "${CONTAINER_NAME}" 2>/dev/null || true
 
             # Ensure proxy network exists
             docker network create npm_proxy_net 2>/dev/null || true
 
-            # Run container attached to npm_proxy_net
+            # Run container attached to npm_proxy_net with log rotation
             docker run -d \
-              --name ${{ env.CONTAINER_NAME }} \
+              --name "${CONTAINER_NAME}" \
               --restart unless-stopped \
               --network npm_proxy_net \
               --cpu-shares 768 \
               --memory 512m \
               --memory-reservation 128m \
-              -e NODE_ENV=production \
-              -e CLERK_SECRET_KEY="${{ secrets.CLERK_SECRET_KEY }}" \
-              -e NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY="${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}" \
-              -e NEXT_PUBLIC_MAPTILER_API_KEY="${{ secrets.NEXT_PUBLIC_MAPTILER_API_KEY }}" \
-              -e NEXT_PUBLIC_MAPTILER_URL="${{ vars.NEXT_PUBLIC_MAPTILER_URL }}" \
-              -e NEXT_PUBLIC_MAPTILER_FIBER_SOURCE_LAYER_ID="${{ vars.NEXT_PUBLIC_MAPTILER_FIBER_SOURCE_LAYER_ID }}" \
-              -e NEXT_PUBLIC_SITE_URL="${{ vars.NEXT_PUBLIC_SITE_URL }}" \
-              -e NEXT_PUBLIC_API_URL="${{ vars.NEXT_PUBLIC_API_URL }}" \
-              ${{ env.IMAGE_NAME }}
+              --log-driver json-file \
+              --log-opt max-size=50m \
+              --log-opt max-file=3 \
+              --env-file "$ENV_FILE" \
+              "${IMAGE_NAME}"
 
             # Clean up unused/dangling Docker images to free up disk space
             docker image prune -f
 
             # Verify frontend container status
             sleep 3
-            docker ps -f name=${{ env.CONTAINER_NAME }}
+            docker ps -f "name=${CONTAINER_NAME}"

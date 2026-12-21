@@ -1,13 +1,17 @@
 using FluentAssertions;
 using MediatR;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Moq;
 using NTC.QoS.Application.Features.User.Requests;
+using NTC.QoS.Application.Features.UserRegion.Requests;
 using NTC.QoS.Application.Services;
+using NTC.QoS.Domain.Constants;
 using NTC.QoS.Domain.Interfaces;
 using NTC.QoS.Domain.Models;
 using NTC.QoS.Domain.Models.DTOs;
 using NTC.QoS.Domain.Models.DTOs.User;
+using NTC.QoS.Domain.Models.DTOs.UserRegion;
 using Xunit;
 
 namespace NTC.QoS.Tests.Application.Services;
@@ -206,6 +210,85 @@ public class UserProvisioningServiceTests
         // Assert
         result.Succeeded.Should().BeTrue();
         _clerkUserServiceMock.Verify(c => c.GetInvitationsAsync(null), Times.Once);
+        _mediatorMock.Verify(m => m.Send(It.Is<CreateUserRequest>(r =>
+            r.User.RoleId == roleId &&
+            r.User.Regions!.Count == 1 &&
+            r.User.Regions[0].RegionId == regionId), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task EnsureUserExistsAsync_WhenInvitedUserAcceptsAndClerkReturnsAcceptedStatus_RecoversMetadataSuccessfully()
+    {
+        // Arrange
+        var authUserId = "user_accepted_invite_001";
+        var userEmail = "fieldofficer7@example.com";
+        var roleId = Guid.NewGuid();
+        var regionId = Guid.NewGuid();
+
+        _mediatorMock.Setup(m => m.Send(It.Is<GetUserByAuthUserIdRequest>(r => r.AuthUserId == authUserId), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResponse<UserDto>
+            {
+                Succeeded = false,
+                Message = "User not found."
+            });
+
+        _clerkUserServiceMock.Setup(c => c.GetUserByIdAsync(authUserId))
+            .ReturnsAsync(new ClerkUserResponse
+            {
+                Id = authUserId,
+                EmailAddresses = [new() { Id = "email_inv_7", EmailAddress = userEmail }],
+                PublicMetadata = null
+            });
+
+        _mediatorMock.Setup(m => m.Send(It.Is<GetAllUsersRequest>(r => r.Email == userEmail), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PaginatedResponse<UserDto>(new List<UserDto>(), 0, 1, 1));
+
+        // Default query returns empty because invitation is already accepted
+        _clerkUserServiceMock.Setup(c => c.GetInvitationsAsync(null))
+            .ReturnsAsync(new List<ClerkInvitationResponse>());
+
+        // Querying "accepted" invitations returns the accepted invitation
+        var inviteJson = System.Text.Json.JsonDocument.Parse($"{{\"role_id\": \"{roleId}\", \"regions\": [{{\"region_id\": \"{regionId}\", \"status\": \"Active\"}}]}}").RootElement;
+        var acceptedInvitations = new List<ClerkInvitationResponse>
+        {
+            new()
+            {
+                Id = "inv_accepted_7",
+                EmailAddress = userEmail,
+                Status = "accepted",
+                PublicMetadata = inviteJson
+            }
+        };
+        _clerkUserServiceMock.Setup(c => c.GetInvitationsAsync("accepted"))
+            .ReturnsAsync(acceptedInvitations);
+
+        _mediatorMock.Setup(m => m.Send(It.Is<CreateUserRequest>(r =>
+                r.User.AuthUserId == authUserId &&
+                r.User.RoleId == roleId &&
+                r.User.Regions != null &&
+                r.User.Regions.Any(reg => reg.RegionId == regionId)),
+            It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResponse<UserDto>
+            {
+                Succeeded = true,
+                Data = new UserDto
+                {
+                    Id = Guid.NewGuid(),
+                    AuthUserId = authUserId,
+                    Email = userEmail
+                }
+            });
+
+        _mediatorMock.Setup(m => m.Send(It.Is<CreateSessionRequest>(r => r.AuthUserId == authUserId), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResponse<bool> { Succeeded = true, Data = true });
+
+        // Act
+        var result = await _service.EnsureUserExistsAsync(authUserId);
+
+        // Assert
+        result.Succeeded.Should().BeTrue();
+        _clerkUserServiceMock.Verify(c => c.GetInvitationsAsync(null), Times.Once);
+        _clerkUserServiceMock.Verify(c => c.GetInvitationsAsync("accepted"), Times.Once);
         _mediatorMock.Verify(m => m.Send(It.Is<CreateUserRequest>(r =>
             r.User.RoleId == roleId &&
             r.User.Regions!.Count == 1 &&
@@ -518,5 +601,150 @@ public class UserProvisioningServiceTests
             r.Id == existingUserId &&
             r.User.FirstName == "UpdatedFirst" &&
             r.User.LastName == "UpdatedLast"), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task EnsureUserExistsAsync_WhenExistingDefaultRoleUserCalledRepeatedly_ThrottlesClerkInvitationLookup()
+    {
+        // Arrange
+        var authUserId = "user_throttle_test_001";
+        var existingUserDto = new UserDto
+        {
+            Id = Guid.NewGuid(),
+            AuthUserId = authUserId,
+            Email = "throttle@example.com",
+            Role = new() { Id = Guid.NewGuid(), Key = NTC.QoS.Domain.Authorization.Roles.User, Name = "User" },
+            FirstName = "Throttle",
+            LastName = "User"
+        };
+
+        using var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var cachedService = new UserProvisioningService(
+            _mediatorMock.Object,
+            _clerkUserServiceMock.Object,
+            _loggerMock.Object,
+            memoryCache: memoryCache);
+
+        _mediatorMock.Setup(m => m.Send(It.Is<GetUserByAuthUserIdRequest>(r => r.AuthUserId == authUserId), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResponse<UserDto> { Succeeded = true, Data = existingUserDto });
+
+        _mediatorMock.Setup(m => m.Send(It.IsAny<GetAllUserRegionsRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PaginatedResponse<UserRegionDto>([], 1, 10, 0));
+
+        _clerkUserServiceMock.Setup(c => c.GetInvitationsAsync(It.IsAny<string?>()))
+            .ReturnsAsync([]);
+
+        // Act
+        await cachedService.EnsureUserExistsAsync(authUserId);
+        await cachedService.EnsureUserExistsAsync(authUserId);
+
+        // Assert
+        _clerkUserServiceMock.Verify(c => c.GetInvitationsAsync(null), Times.Once);
+    }
+
+    [Fact]
+    public async Task EnsureUserExistsAsync_WhenConcurrentCallsForSameDefaultRoleUser_CoalescesClerkInvitationLookup()
+    {
+        // Arrange
+        var authUserId = "user_coalesce_test_002";
+        var existingUserDto = new UserDto
+        {
+            Id = Guid.NewGuid(),
+            AuthUserId = authUserId,
+            Email = "coalesce@example.com",
+            Role = new() { Id = Guid.NewGuid(), Key = NTC.QoS.Domain.Authorization.Roles.User, Name = "User" },
+            FirstName = "Coalesce",
+            LastName = "User"
+        };
+
+        using var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var cachedService = new UserProvisioningService(
+            _mediatorMock.Object,
+            _clerkUserServiceMock.Object,
+            _loggerMock.Object,
+            memoryCache: memoryCache);
+
+        var tcs = new TaskCompletionSource<List<ClerkInvitationResponse>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var enteredClerk = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        _mediatorMock.Setup(m => m.Send(It.Is<GetUserByAuthUserIdRequest>(r => r.AuthUserId == authUserId), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResponse<UserDto> { Succeeded = true, Data = existingUserDto });
+
+        _mediatorMock.Setup(m => m.Send(It.IsAny<GetAllUserRegionsRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PaginatedResponse<UserRegionDto>([], 1, 10, 0));
+
+        _clerkUserServiceMock.Setup(c => c.GetInvitationsAsync(null))
+            .Returns(() =>
+            {
+                enteredClerk.TrySetResult(true);
+                return tcs.Task;
+            });
+        _clerkUserServiceMock.Setup(c => c.GetInvitationsAsync(ClerkInvitationStatus.Accepted))
+            .ReturnsAsync([]);
+        _clerkUserServiceMock.Setup(c => c.GetInvitationsAsync(ClerkInvitationStatus.Pending))
+            .ReturnsAsync([]);
+
+        // Act
+        var firstCall = cachedService.EnsureUserExistsAsync(authUserId);
+        await enteredClerk.Task;
+        var secondCall = cachedService.EnsureUserExistsAsync(authUserId);
+        await secondCall;
+        tcs.SetResult([]);
+        await firstCall;
+
+        // Assert
+        _clerkUserServiceMock.Verify(c => c.GetInvitationsAsync(null), Times.Once);
+    }
+
+    [Fact]
+    public async Task UpsertUserFromWebhookAsync_InvalidatesReconciliationCooldown()
+    {
+        // Arrange
+        var authUserId = "user_invalidate_test_003";
+        var existingUserId = Guid.NewGuid();
+        var existingUserDto = new UserDto
+        {
+            Id = existingUserId,
+            AuthUserId = authUserId,
+            Email = "invalidate@example.com",
+            Role = new() { Id = Guid.NewGuid(), Key = NTC.QoS.Domain.Authorization.Roles.User, Name = "User" },
+            FirstName = "Invalidate",
+            LastName = "User"
+        };
+
+        using var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var cachedService = new UserProvisioningService(
+            _mediatorMock.Object,
+            _clerkUserServiceMock.Object,
+            _loggerMock.Object,
+            memoryCache: memoryCache);
+
+        _mediatorMock.Setup(m => m.Send(It.Is<GetUserByAuthUserIdRequest>(r => r.AuthUserId == authUserId), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResponse<UserDto> { Succeeded = true, Data = existingUserDto });
+
+        _mediatorMock.Setup(m => m.Send(It.IsAny<GetAllUserRegionsRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PaginatedResponse<UserRegionDto>([], 1, 10, 0));
+
+        _mediatorMock.Setup(m => m.Send(It.Is<UpdateUserByIdRequest>(r => r.Id == existingUserId), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResponse<UserDto> { Succeeded = true, Data = existingUserDto });
+
+        _clerkUserServiceMock.Setup(c => c.GetInvitationsAsync(It.IsAny<string?>()))
+            .ReturnsAsync([]);
+
+        var webhookData = new ClerkUserData
+        {
+            Id = authUserId,
+            FirstName = "Invalidate",
+            LastName = "User",
+            EmailAddresses = [new() { EmailAddress = "invalidate@example.com" }]
+        };
+
+        // Act
+        await cachedService.EnsureUserExistsAsync(authUserId);
+        await cachedService.UpsertUserFromWebhookAsync(webhookData);
+        await cachedService.EnsureUserExistsAsync(authUserId);
+
+        // Assert
+        _clerkUserServiceMock.Verify(c => c.GetInvitationsAsync(null), Times.Exactly(2));
     }
 }

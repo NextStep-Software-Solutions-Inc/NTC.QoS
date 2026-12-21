@@ -82,7 +82,7 @@ export function PhilippinesCellsiteMap({
 
         try {
           // Set API key - should be from environment variable
-          maptilersdk.config.apiKey = process.env.NEXT_PUBLIC_MAPTILER_API_KEY || "YdGJjWFVpmrHqz1FNIwk";
+          maptilersdk.config.apiKey = process.env.NEXT_PUBLIC_MAPTILER_API_KEY || "";
 
           // Create map with fixed zoom showing entire Philippines
           const map = new maptilersdk.Map({

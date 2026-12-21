@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using NTC.QoS.Domain.Authorization;
 using NTC.QoS.Domain.Enums;
@@ -13,12 +14,16 @@ namespace NTC.QoS.Infrastructure.Services;
 /// </summary>
 public class UserAuthorizationService : IUserAuthorizationService
 {
+    private const string ReconcileCooldownKeyPrefix = "auth_reconcile_cooldown:";
+    private static readonly TimeSpan ReconcileCooldown = TimeSpan.FromMinutes(15);
+
     private readonly IUserContextService _userContextService;
     private readonly IUserRepository _userRepository;
     private readonly IUserRegionRepository _userRegionRepository;
     private readonly ApplicationDbContext _dbContext;
     private readonly IUserProvisioningService _userProvisioningService;
     private readonly ILogger<UserAuthorizationService> _logger;
+    private readonly IMemoryCache? _memoryCache;
 
     // Cache for user data to avoid repeated database calls within a request
     private UserDto? _cachedUser;
@@ -31,7 +36,8 @@ public class UserAuthorizationService : IUserAuthorizationService
         IUserRegionRepository userRegionRepository,
         ApplicationDbContext dbContext,
         IUserProvisioningService userProvisioningService,
-        ILogger<UserAuthorizationService> logger)
+        ILogger<UserAuthorizationService> logger,
+        IMemoryCache? memoryCache = null)
     {
         _userContextService = userContextService;
         _userRepository = userRepository;
@@ -39,6 +45,7 @@ public class UserAuthorizationService : IUserAuthorizationService
         _dbContext = dbContext;
         _userProvisioningService = userProvisioningService;
         _logger = logger;
+        _memoryCache = memoryCache;
     }
 
     public async Task<UserDto?> GetCurrentUserAsync(CancellationToken cancellationToken = default)
@@ -69,6 +76,25 @@ public class UserAuthorizationService : IUserAuthorizationService
                 if (provisionResult.Succeeded)
                 {
                     user = await _userRepository.FirstOrDefaultAsync(userQuery, cancellationToken);
+                }
+            }
+            else
+            {
+                // Self-healing check: if the user exists but has the default role,
+                // trigger reconciliation to recover any assigned invitation metadata
+                var isDefaultRole = user.Role == null || Roles.IsUser(user.Role.Key);
+                if (isDefaultRole)
+                {
+                    var cooldownKey = $"{ReconcileCooldownKeyPrefix}{authUserId}";
+                    if (_memoryCache == null || !_memoryCache.TryGetValue(cooldownKey, out _))
+                    {
+                        var reconcileResult = await _userProvisioningService.EnsureUserExistsAsync(authUserId, cancellationToken);
+                        _memoryCache?.Set(cooldownKey, true, ReconcileCooldown);
+                        if (reconcileResult.Succeeded)
+                        {
+                            user = await _userRepository.FirstOrDefaultAsync(userQuery, cancellationToken);
+                        }
+                    }
                 }
             }
 

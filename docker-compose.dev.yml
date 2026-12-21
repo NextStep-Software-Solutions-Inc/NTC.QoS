@@ -24,6 +24,11 @@ services:
       - DefaultAdmin__Password=${DEFAULT_ADMIN_PASSWORD}
     expose:
       - "8080"
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     networks:
       - data-network
       - npm-default
