@@ -37,7 +37,7 @@ def main():
     try:
         subprocess.run(["git", "fetch", "origin", base_ref], check=True)
         if head_sha and pr_number:
-            subprocess.run(["git", "fetch", "--depth=1", "origin", f"pull/{pr_number}/head"], check=True)
+            subprocess.run(["git", "fetch", "origin", f"pull/{pr_number}/head"], check=True)
             diff_output = subprocess.check_output(["git", "diff", f"origin/{base_ref}...FETCH_HEAD"], text=True)
         else:
             diff_output = subprocess.check_output(["git", "diff", f"origin/{base_ref}...HEAD"], text=True)
