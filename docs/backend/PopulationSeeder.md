@@ -155,13 +155,15 @@ For production environments, **the in-place transactional SQL script is the requ
 
 Because the QoS backend schema is relational (`Barangays` $\to$ `Municipalities` $\to$ `Provinces` $\to$ `Regions`), pointing `Provinces."RegionId"` to NIR on the 3 transferred provinces automatically cascades all 63 municipalities and 1,353 barangays into NIR without modifying a single municipality or barangay row.
 
+> **Post-Migration Access Control Note:** Review and provision `UserRegion` assignments for NIR (`PH18`) immediately after migration. Users previously scoped to Region VI (`PH06`) or Region VII (`PH07`) will lose regional access to Negros Occidental, Negros Oriental, and Siquijor once those provinces are reassigned to `PH18`.
+
 ### Pipeline Tooling in Repository
 
-* **Database Migration**: [`scripts/migrate_db_ra12000_nir.sql`](file:///c:/Users/almau/NTC.QoS-Backend/scripts/migrate_db_ra12000_nir.sql)
+* **Database Migration**: [`scripts/migrate_db_ra12000_nir.sql`](../../scripts/migrate_db_ra12000_nir.sql)
   * Idempotent SQL script that creates NIR (`PH18`), updates the 3 province foreign keys, and uses PostGIS `ST_Union` to recalculate Region VI, VII, and NIR boundaries and demographic metrics atomically.
-* **GeoJSON Transformation Pipeline**: [`scripts/transform_geojson_ra12000.py`](file:///c:/Users/almau/NTC.QoS-Backend/scripts/transform_geojson_ra12000.py)
+* **GeoJSON Transformation Pipeline**: [`scripts/transform_geojson_ra12000.py`](../../scripts/transform_geojson_ra12000.py)
   * Generates updated GeoJSON boundary files (`admin1` to `admin4`) with Shapely geometry unions and PCODE reassignments for seeder synchronization.
-* **Staged GeoJSON Applicator**: [`scripts/apply_staged_geojson.py`](file:///c:/Users/almau/NTC.QoS-Backend/scripts/apply_staged_geojson.py)
+* **Staged GeoJSON Applicator**: [`scripts/apply_staged_geojson.py`](../../scripts/apply_staged_geojson.py)
   * Stages transformed files with pre-migration backups (`.bak_pre_ra12000`) and dry-run simulation support.
 
 ### Verification Queries

@@ -6,6 +6,11 @@
 -- 2. Updates Province foreign keys: Negros Occidental, Negros Oriental, Siquijor -> NIR.
 -- 3. Recalculates Region VII (Central Visayas) boundary = Cebu + Bohol.
 -- 4. Recalculates Region VI (Western Visayas) boundary = excluding Negros Occidental.
+--
+-- Post-Migration Note:
+-- Review and update UserRegion access assignments for NIR (PH18), as users
+-- previously scoped to Region VI or Region VII will lose regional access to
+-- Negros Occidental, Negros Oriental, and Siquijor until NIR access is granted.
 -- ==============================================================================
 
 -- Ensure PostGIS extension is enabled before executing spatial operations
@@ -19,6 +24,8 @@ END $$;
 
 BEGIN;
 
+SET LOCAL search_path = public, extensions;
+
 DO $$
 DECLARE
     -- Candidate deterministic UUID for NIR
@@ -26,6 +33,10 @@ DECLARE
     v_nir_id UUID;
     v_r7_id UUID;
     v_r6_id UUID;
+    v_nir_prov_count INTEGER;
+    v_r7_prov_count INTEGER;
+    v_r6_prov_count INTEGER;
+    v_updated_count INTEGER;
     v_now TIMESTAMPTZ := clock_timestamp();
     v_system_user TEXT := 'System';
 BEGIN
@@ -33,8 +44,8 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'postgis') THEN
         RAISE EXCEPTION 'PostGIS extension is not installed or enabled in target database. Please ensure PostGIS is enabled before running spatial migrations.';
     END IF;
-    SELECT "Id" INTO v_r7_id FROM "Regions" WHERE "Code" = 'PH07' LIMIT 1;
-    SELECT "Id" INTO v_r6_id FROM "Regions" WHERE "Code" = 'PH06' LIMIT 1;
+    SELECT "Id" INTO v_r7_id FROM "Regions" WHERE "Code" = 'PH07' AND NOT "IsDeleted" LIMIT 1;
+    SELECT "Id" INTO v_r6_id FROM "Regions" WHERE "Code" = 'PH06' AND NOT "IsDeleted" LIMIT 1;
 
     IF v_r7_id IS NULL THEN
         RAISE EXCEPTION 'Region VII (Code PH07) not found in Regions table!';
@@ -44,8 +55,37 @@ BEGIN
         RAISE EXCEPTION 'Region VI (Code PH06) not found in Regions table!';
     END IF;
 
+    -- Verify expected active provinces and non-null boundaries before mutating data
+    SELECT COUNT(*) INTO v_nir_prov_count
+    FROM "Provinces"
+    WHERE "Code" IN ('PH06045', 'PH07046', 'PH07061')
+      AND NOT "IsDeleted"
+      AND "Boundaries" IS NOT NULL;
+    IF v_nir_prov_count <> 3 THEN
+        RAISE EXCEPTION 'Expected 3 active NIR provinces with non-null boundaries (PH06045, PH07046, PH07061), found %.', v_nir_prov_count;
+    END IF;
+
+    SELECT COUNT(*) INTO v_r7_prov_count
+    FROM "Provinces"
+    WHERE "Code" IN ('PH07012', 'PH07022')
+      AND NOT "IsDeleted"
+      AND "Boundaries" IS NOT NULL;
+    IF v_r7_prov_count <> 2 THEN
+        RAISE EXCEPTION 'Expected 2 active Region VII provinces with non-null boundaries (PH07012, PH07022), found %.', v_r7_prov_count;
+    END IF;
+
+    SELECT COUNT(*) INTO v_r6_prov_count
+    FROM "Provinces"
+    WHERE "RegionId" = v_r6_id
+      AND "Code" NOT IN ('PH06045')
+      AND NOT "IsDeleted"
+      AND "Boundaries" IS NOT NULL;
+    IF v_r6_prov_count <> 5 THEN
+        RAISE EXCEPTION 'Expected 5 remaining active Region VI provinces with non-null boundaries, found %.', v_r6_prov_count;
+    END IF;
+
     -- Check if NIR already exists by code
-    SELECT "Id" INTO v_nir_id FROM "Regions" WHERE "Code" = 'PH18' LIMIT 1;
+    SELECT "Id" INTO v_nir_id FROM "Regions" WHERE "Code" = 'PH18' AND NOT "IsDeleted" LIMIT 1;
 
     -- 1. Insert NIR into Regions table using PostGIS union of its constituent provinces
     IF v_nir_id IS NULL THEN
@@ -80,7 +120,8 @@ BEGIN
             v_now,
             v_system_user
         FROM "Provinces" p
-        WHERE p."Code" IN ('PH06045', 'PH07046', 'PH07061');
+        WHERE p."Code" IN ('PH06045', 'PH07046', 'PH07061')
+          AND NOT p."IsDeleted";
         
         RAISE NOTICE 'Inserted NIR (PH18) with ID: %', v_nir_id;
     ELSE
@@ -92,7 +133,13 @@ BEGIN
     SET "RegionId" = v_nir_id,
         "UpdatedAt" = v_now,
         "UpdatedBy" = v_system_user
-    WHERE "Code" IN ('PH06045', 'PH07046', 'PH07061');
+    WHERE "Code" IN ('PH06045', 'PH07046', 'PH07061')
+      AND NOT "IsDeleted";
+
+    GET DIAGNOSTICS v_updated_count = ROW_COUNT;
+    IF v_updated_count <> 3 THEN
+        RAISE EXCEPTION 'Expected to update 3 provinces to NIR, updated %.', v_updated_count;
+    END IF;
     
     RAISE NOTICE 'Updated 3 provinces (Negros Occidental, Negros Oriental, Siquijor) to Region NIR.';
 
@@ -116,6 +163,7 @@ BEGIN
             ST_Multi(ST_Union(p."Boundaries")) AS new_geom
         FROM "Provinces" p
         WHERE p."Code" IN ('PH07012', 'PH07022') -- Bohol, Cebu
+          AND NOT p."IsDeleted"
     ) sub
     WHERE r."Id" = v_r7_id;
     
@@ -141,6 +189,7 @@ BEGIN
             ST_Multi(ST_Union(p."Boundaries")) AS new_geom
         FROM "Provinces" p
         WHERE p."RegionId" = v_r6_id AND p."Code" NOT IN ('PH06045')
+          AND NOT p."IsDeleted"
     ) sub
     WHERE r."Id" = v_r6_id;
 

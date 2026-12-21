@@ -293,15 +293,26 @@ def process_admin_streaming(src_path: Path, dst_path: Path, admin_level: int):
                     break
                     
             if has_match:
-                # Patch ADM1 properties
-                new_line = re.sub(r'"ADM1_PCODE"\s*:\s*"PH0[67]"', f'"ADM1_PCODE": "{NIR_PCODE}"', line)
-                new_line = re.sub(r'"ADM1_EN"\s*:\s*"Region (VI|VII) \([^"]+\)"', f'"ADM1_EN": "{NIR_NAME}"', new_line)
+                # Patch ADM1 properties and ensure both fields updated exactly once
+                new_line, pcode_subs = re.subn(r'"ADM1_PCODE"\s*:\s*"PH0[67]"', f'"ADM1_PCODE": "{NIR_PCODE}"', line)
+                new_line, name_subs = re.subn(r'"ADM1_EN"\s*:\s*"[^"]+"', f'"ADM1_EN": "{NIR_NAME}"', new_line)
+                if pcode_subs != 1 or name_subs != 1:
+                    raise ValueError(
+                        f"Unexpected ADM1 property substitution counts (pcode={pcode_subs}, name={name_subs}) "
+                        f"on feature #{total_count} in {src_path.name}"
+                    )
                 f_out.write(new_line)
                 updated_count += 1
             else:
                 f_out.write(line)
 
     print(f"  Processed {total_count} admin{admin_level} features ({updated_count} patched to NIR) in {time.time() - t0:.2f}s")
+
+
+def require(condition: bool, message: str) -> None:
+    """Raise ValueError when validation fails (not stripped by Python -O)."""
+    if not condition:
+        raise ValueError(message)
 
 
 def validate_staged_files(staging_dir: Path, strict: bool = True):
@@ -312,7 +323,7 @@ def validate_staged_files(staging_dir: Path, strict: bool = True):
     
     # 1. Admin 1 Validation
     a1_path = staging_dir / "admin1.geojson"
-    assert a1_path.exists(), "admin1.geojson missing!"
+    require(a1_path.exists(), "admin1.geojson missing!")
     regions = {}
     with open(a1_path, "r", encoding="utf-8") as f:
         for line in f:
@@ -321,19 +332,19 @@ def validate_staged_files(staging_dir: Path, strict: bool = True):
                 pcode = feat["properties"]["ADM1_PCODE"]
                 regions[pcode] = feat
     
-    assert len(regions) == 18, f"Expected 18 regions, found {len(regions)}"
-    assert "PH18" in regions, "PH18 (NIR) missing from admin1!"
-    assert "PH07" in regions, "PH07 missing from admin1!"
-    assert "PH06" in regions, "PH06 missing from admin1!"
+    require(len(regions) == 18, f"Expected 18 regions, found {len(regions)}")
+    require("PH18" in regions, "PH18 (NIR) missing from admin1!")
+    require("PH07" in regions, "PH07 missing from admin1!")
+    require("PH06" in regions, "PH06 missing from admin1!")
     
     # Verify NIR geometry
     nir_shape = shape(regions["PH18"]["geometry"])
-    assert nir_shape.is_valid, "NIR geometry is invalid!"
+    require(nir_shape.is_valid, "NIR geometry is invalid!")
     print(f"  ✓ Admin 1: 18 regions verified. NIR geometry is valid ({nir_shape.geom_type}).")
 
     # 2. Admin 2 Validation
     a2_path = staging_dir / "admin2.geojson"
-    assert a2_path.exists(), "admin2.geojson missing!"
+    require(a2_path.exists(), "admin2.geojson missing!")
     nir_provs = []
     r7_provs = []
     r6_provs = []
@@ -342,35 +353,35 @@ def validate_staged_files(staging_dir: Path, strict: bool = True):
             if '"ADM2_PCODE"' in line:
                 for pcode in NIR_PROVINCE_CODES:
                     if f'"ADM2_PCODE": "{pcode}"' in line or f'"ADM2_PCODE":"{pcode}"' in line:
-                        assert f'"ADM1_PCODE": "{NIR_PCODE}"' in line, f"{pcode} did not have ADM1_PCODE: PH18"
+                        require(f'"ADM1_PCODE": "{NIR_PCODE}"' in line, f"{pcode} did not have ADM1_PCODE: PH18")
                         nir_provs.append(pcode)
                 for pcode in R7_REMAINING_CODES:
                     if f'"ADM2_PCODE": "{pcode}"' in line or f'"ADM2_PCODE":"{pcode}"' in line:
-                        assert '"ADM1_PCODE": "PH07"' in line
+                        require('"ADM1_PCODE": "PH07"' in line, f"{pcode} did not have ADM1_PCODE: PH07")
                         r7_provs.append(pcode)
                 for pcode in R6_REMAINING_CODES:
                     if f'"ADM2_PCODE": "{pcode}"' in line or f'"ADM2_PCODE":"{pcode}"' in line:
-                        assert '"ADM1_PCODE": "PH06"' in line
+                        require('"ADM1_PCODE": "PH06"' in line, f"{pcode} did not have ADM1_PCODE: PH06")
                         r6_provs.append(pcode)
                         
-    assert len(nir_provs) == 3, f"Expected 3 NIR provinces, found {len(nir_provs)}"
-    assert len(r7_provs) == 2, f"Expected 2 Region VII provinces, found {len(r7_provs)}"
-    assert len(r6_provs) == 5, f"Expected 5 Region VI provinces, found {len(r6_provs)}"
+    require(len(nir_provs) == 3, f"Expected 3 NIR provinces, found {len(nir_provs)}")
+    require(len(r7_provs) == 2, f"Expected 2 Region VII provinces, found {len(r7_provs)}")
+    require(len(r6_provs) == 5, f"Expected 5 Region VI provinces, found {len(r6_provs)}")
     print(f"  ✓ Admin 2: Province distribution verified (NIR: 3, Region VII: 2, Region VI: 5).")
 
     # 3. Admin 3 Validation
     a3_path = staging_dir / "admin3.geojson"
-    assert a3_path.exists(), "admin3.geojson missing!"
+    require(a3_path.exists(), "admin3.geojson missing!")
     a3_nir_count = 0
     with open(a3_path, "r", encoding="utf-8") as f:
         for line in f:
             if f'"ADM1_PCODE": "{NIR_PCODE}"' in line:
                 a3_nir_count += 1
-    assert a3_nir_count > 0, "No municipalities/cities found mapped to NIR (PH18) in admin3.geojson!"
+    require(a3_nir_count > 0, "No municipalities/cities found mapped to NIR (PH18) in admin3.geojson!")
     if a3_nir_count != EXPECTED_NIR_MUNICIPALITY_COUNT:
         msg = f"NIR municipality count ({a3_nir_count}) does not match expected baseline ({EXPECTED_NIR_MUNICIPALITY_COUNT})."
         if strict:
-            raise AssertionError(f"{msg} Pass --skip-strict-counts if target boundary dataset uses different administrative classifications.")
+            raise ValueError(f"{msg} Pass --skip-strict-counts if target boundary dataset uses different administrative classifications.")
         else:
             print(f"  ⚠️  Admin 3 Notice: {msg} (allowed via --skip-strict-counts).")
     else:
@@ -378,17 +389,17 @@ def validate_staged_files(staging_dir: Path, strict: bool = True):
 
     # 4. Admin 4 Validation
     a4_path = staging_dir / "admin4.geojson"
-    assert a4_path.exists(), "admin4.geojson missing!"
+    require(a4_path.exists(), "admin4.geojson missing!")
     a4_nir_count = 0
     with open(a4_path, "r", encoding="utf-8") as f:
         for line in f:
             if f'"ADM1_PCODE": "{NIR_PCODE}"' in line:
                 a4_nir_count += 1
-    assert a4_nir_count > 0, "No barangays found mapped to NIR (PH18) in admin4.geojson!"
+    require(a4_nir_count > 0, "No barangays found mapped to NIR (PH18) in admin4.geojson!")
     if a4_nir_count != EXPECTED_NIR_BARANGAY_COUNT:
         msg = f"NIR barangay count ({a4_nir_count}) does not match expected baseline ({EXPECTED_NIR_BARANGAY_COUNT})."
         if strict:
-            raise AssertionError(f"{msg} Pass --skip-strict-counts if target boundary dataset uses an alternate PSA census year.")
+            raise ValueError(f"{msg} Pass --skip-strict-counts if target boundary dataset uses an alternate PSA census year.")
         else:
             print(f"  ⚠️  Admin 4 Notice: {msg} (allowed via --skip-strict-counts).")
     else:
