@@ -2,6 +2,7 @@ import os
 import re
 import subprocess
 import sys
+import traceback
 import requests
 from google import genai
 
@@ -45,29 +46,38 @@ def main():
         print("::error::Invalid BASE_REF format.")
         sys.exit(1)
 
-    if head_sha and not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
-        print("::error::Invalid HEAD_SHA format.")
-        sys.exit(1)
+    if head_sha:
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
+            print("::error::Invalid HEAD_SHA format.")
+            sys.exit(1)
+        head_sha = head_sha.lower()
 
     # Extract Git Diff
     try:
         subprocess.run(["git", "fetch", "--", "origin", base_ref], check=True)
         if head_sha and pr_number:
-            subprocess.run(["git", "fetch", "--", "origin", f"pull/{pr_number}/head"], check=True)
-            fetched_sha = subprocess.check_output(["git", "rev-parse", "FETCH_HEAD"], text=True).strip()
-            if fetched_sha.lower() != head_sha.lower():
-                subprocess.run(["git", "fetch", "--", "origin", head_sha], check=True)
-                fetched_sha = subprocess.check_output(["git", "rev-parse", "FETCH_HEAD"], text=True).strip()
-                if fetched_sha.lower() != head_sha.lower():
-                    raise ValueError(
-                        f"Fetched PR head SHA ({fetched_sha}) does not match expected HEAD_SHA ({head_sha})."
-                    )
+            fetched_sha = ""
+            for ref in (f"pull/{pr_number}/head", head_sha):
+                subprocess.run(["git", "fetch", "--", "origin", ref], check=True)
+                fetched_sha = subprocess.check_output(["git", "rev-parse", "FETCH_HEAD"], text=True).strip().lower()
+                if fetched_sha == head_sha:
+                    break
+            else:
+                raise ValueError(
+                    f"Fetched PR head SHA ({fetched_sha}) does not match expected HEAD_SHA ({head_sha})."
+                )
             diff_bytes = subprocess.check_output(["git", "diff", f"origin/{base_ref}...FETCH_HEAD", "--"])
         else:
             diff_bytes = subprocess.check_output(["git", "diff", f"origin/{base_ref}...HEAD", "--"])
-        diff_output = diff_bytes.decode("utf-8", errors="replace")
-    except Exception as e:
+        try:
+            diff_output = diff_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            print("::warning::PR diff contains non-UTF-8 bytes; escaping invalid bytes with backslashreplace.")
+            diff_output = diff_bytes.decode("utf-8", errors="backslashreplace")
+    except (subprocess.CalledProcessError, ValueError, OSError) as e:
         print(f"::error::Failed to extract git diff: {e}")
+        if os.getenv("RUNNER_DEBUG") == "1" or os.getenv("DEBUG", "").lower() in ("1", "true"):
+            print(traceback.format_exc())
         sys.exit(1)
 
     if not diff_output.strip():
