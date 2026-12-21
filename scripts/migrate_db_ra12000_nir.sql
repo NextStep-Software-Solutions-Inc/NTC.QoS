@@ -215,3 +215,14 @@ SELECT "Code", "Name", ST_IsValid("Boundaries") AS "GeometryIsValid", ST_Geometr
 FROM "Regions"
 WHERE "Code" IN ('PH06', 'PH07', 'PH18')
 ORDER BY "Code";
+
+-- 3. Post-migration RBAC audit: verify active user assignments across PH06, PH07, and PH18
+--    Ensure users requiring access to Negros Occidental, Negros Oriental, or Siquijor are provisioned on PH18.
+SELECT r."Code" AS "RegionCode", r."Name" AS "RegionName", COUNT(DISTINCT u."Id") AS "AssignedUserCount"
+FROM "Regions" r
+LEFT JOIN "UserRegions" ur ON ur."RegionId" = r."Id" AND NOT ur."IsDeleted"
+LEFT JOIN "Users" u ON u."Id" = ur."UserId" AND NOT u."IsDeleted"
+WHERE r."Code" IN ('PH06', 'PH07', 'PH18')
+  AND NOT r."IsDeleted"
+GROUP BY r."Code", r."Name"
+ORDER BY r."Code";
