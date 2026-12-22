@@ -1,0 +1,4 @@
+# Python dependencies for NTC QoS administrative boundary transformation and PR review scripts
+shapely>=2.0.0,<3
+google-genai>=1.0.0,<2
+requests>=2.32.4,<3
