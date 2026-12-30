@@ -3,8 +3,10 @@ import re
 import subprocess
 import sys
 import traceback
+
 import requests
 from google import genai
+
 
 def main():
     gemini_api_key = os.getenv("GEMINI_API_KEY")
