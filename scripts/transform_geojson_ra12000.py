@@ -27,6 +27,8 @@ from shapely.geometry import shape, mapping, MultiPolygon, Polygon
 from shapely.ops import unary_union
 
 # Target constants
+R6_PCODE = "PH06"
+R7_PCODE = "PH07"
 NIR_PCODE = "PH18"
 NIR_NAME = "Negros Island Region (NIR)"
 NIR_ALT_NAME = "Negros Island Region"
@@ -37,12 +39,6 @@ NIR_PROVINCE_CODES = {
     "PH07046": "Negros Oriental",
     "PH07061": "Siquijor"
 }
-
-# Expected baseline counts under official PSA/HDX administrative boundary definitions:
-# Negros Occidental: 32 (19 mun + 13 cities), Negros Oriental: 25 (19 mun + 6 cities), Siquijor: 6 mun = 63
-EXPECTED_NIR_MUNICIPALITY_COUNT = 63
-# Negros Occidental: 662, Negros Oriental: 557, Siquijor: 134 = 1,353
-EXPECTED_NIR_BARANGAY_COUNT = 1353
 
 R7_REMAINING_CODES = {
     "PH07012": "Bohol",
@@ -63,13 +59,44 @@ ALL_WATCHED_PROVINCES = {
     **R6_REMAINING_CODES
 }
 
-# Official PSA 2020 CPH figures for Highly Urbanized Cities (HUCs) that PSA excludes from
-# provincial rows in Provincebdry.geojson but includes in regional rows in Regionbdry.geojson.
-HUC_POPULATION_ADJUSTMENTS = {
-    "PH18": {"total_pop": 600783, "hhold_pop": 597615, "hhold_cnt": 142936},    # Bacolod City
-    "PH06": {"total_pop": 457626, "hhold_pop": 455287, "hhold_cnt": 104313},    # Iloilo City
-    "PH07": {"total_pop": 1825889, "hhold_pop": 1814349, "hhold_cnt": 471314},  # Cebu + Lapu-Lapu + Mandaue Cities
+POPULATION_METRICS = (
+    ("TotalPop", "total_pop"),
+    ("HouseholdPop", "hhold_pop"),
+    ("HouseholdCount", "hhold_cnt"),
+)
+POPULATION_FIELD_NAMES = ("TOTAL_POPN", "TOTAL_POP", "HHOLD_POPN", "HHOLD_CNT")
+
+# Centralized census configuration and PSA 2020 CPH Highly Urbanized City (HUC) constants.
+# Keep huc_excluded_province_baselines and huc_population_adjustments in sync with
+# scripts/migrate_db_ra12000_nir.sql.
+CENSUS_CONFIG = {
+    "census_year": 2020,
+    "expected_total_regions": 18,
+    # Official PSA/HDX administrative boundary counts for NIR:
+    # Negros Occidental: 32 (19 mun + 13 cities), Negros Oriental: 25 (19 mun + 6 cities), Siquijor: 6 mun = 63
+    "expected_nir_municipality_count": 63,
+    # Negros Occidental: 662, Negros Oriental: 557, Siquijor: 134 = 1,353
+    "expected_nir_barangay_count": 1353,
+    # PSA 2020 CPH provincial TotalPopulation baselines where HUCs are excluded from provincial rows.
+    "huc_excluded_province_baselines": {
+        "PH06045": 2623172,  # Negros Occidental (excludes Bacolod City)
+        "PH06030": 2051899,  # Iloilo (excludes Iloilo City)
+        "PH07022": 3325385,  # Cebu (excludes Cebu, Lapu-Lapu, Mandaue Cities)
+    },
+    # Official PSA 2020 CPH figures for HUCs excluded from Provincebdry.geojson but included in Regionbdry.geojson.
+    "huc_population_adjustments": {
+        "PH18": {"total_pop": 600783, "hhold_pop": 597615, "hhold_cnt": 142936},    # Bacolod City
+        "PH06": {"total_pop": 457626, "hhold_pop": 455287, "hhold_cnt": 104313},    # Iloilo City
+        "PH07": {"total_pop": 1825889, "hhold_pop": 1814349, "hhold_cnt": 471314},  # Cebu + Lapu-Lapu + Mandaue Cities
+    },
 }
+
+# Backwards-compatible module-level aliases
+EXPECTED_TOTAL_REGION_COUNT = CENSUS_CONFIG["expected_total_regions"]
+EXPECTED_NIR_MUNICIPALITY_COUNT = CENSUS_CONFIG["expected_nir_municipality_count"]
+EXPECTED_NIR_BARANGAY_COUNT = CENSUS_CONFIG["expected_nir_barangay_count"]
+HUC_EXCLUDED_PROVINCE_BASELINES = CENSUS_CONFIG["huc_excluded_province_baselines"]
+HUC_POPULATION_ADJUSTMENTS = CENSUS_CONFIG["huc_population_adjustments"]
 
 ADMIN_FILENAMES = {
     1: "admin1.geojson",
@@ -133,7 +160,7 @@ def aggregate_region_population(props: dict[str, dict], codes) -> dict[str, int]
     Returns None if no population fields exist on any province in codes.
     Raises ValueError if any metric is partially present across provinces.
     """
-    metric_names = ("total_pop", "hhold_pop", "hhold_cnt")
+    metric_names = tuple(metric_key for _, metric_key in POPULATION_METRICS)
     values_by_metric: dict[str, dict[str, int | None]] = {m: {} for m in metric_names}
 
     for code in codes:
@@ -163,6 +190,64 @@ def aggregate_region_population(props: dict[str, dict], codes) -> dict[str, int]
 def format_pop(val: int, as_str: bool):
     """Format population integer as string or int to match source GeoJSON convention."""
     return str(val) if as_str else int(val)
+
+
+def apply_huc_population_adjustments(
+    old_region_pops: dict[str, tuple[int | None, int | None, int | None]],
+    props: dict[str, dict],
+    r6_pop: dict[str, int],
+    r7_pop: dict[str, int],
+    nir_pop: dict[str, int],
+    huc_adjustments: dict[str, dict[str, int]] | None = None,
+) -> tuple[list[str], list[str]]:
+    """
+    Conditionally add PSA HUC offsets when legacy Regionbdry - Provincebdry sum matches
+    the exact HUC delta (prevents dropping HUCs and prevents double-counting HUC-inclusive datasets).
+    Mutates r6_pop, r7_pop, and nir_pop in-place when matched and returns applied metric labels.
+    """
+    if R6_PCODE not in old_region_pops or R7_PCODE not in old_region_pops:
+        return [], []
+
+    adjustments = HUC_POPULATION_ADJUSTMENTS if huc_adjustments is None else huc_adjustments
+    neg_occ_pop = extract_province_population(props["PH06045"])
+    neg_or_pop = extract_province_population(props["PH07046"])
+    siquijor_pop = extract_province_population(props["PH07061"])
+
+    huc_applied_r6_nir: list[str] = []
+    huc_applied_r7: list[str] = []
+
+    for idx, (label, metric_key) in enumerate(POPULATION_METRICS):
+        old_r6 = old_region_pops[R6_PCODE][idx]
+        if (
+            old_r6 is not None
+            and neg_occ_pop[idx] is not None
+            and metric_key in r6_pop
+            and metric_key in nir_pop
+        ):
+            legacy_r6_prov_sum = r6_pop[metric_key] + neg_occ_pop[idx]
+            expected_r6_nir_huc = (
+                adjustments[R6_PCODE][metric_key]
+                + adjustments[NIR_PCODE][metric_key]
+            )
+            if old_r6 - legacy_r6_prov_sum == expected_r6_nir_huc:
+                r6_pop[metric_key] += adjustments[R6_PCODE][metric_key]
+                nir_pop[metric_key] += adjustments[NIR_PCODE][metric_key]
+                huc_applied_r6_nir.append(label)
+
+        old_r7 = old_region_pops[R7_PCODE][idx]
+        if (
+            old_r7 is not None
+            and neg_or_pop[idx] is not None
+            and siquijor_pop[idx] is not None
+            and metric_key in r7_pop
+        ):
+            legacy_r7_prov_sum = r7_pop[metric_key] + neg_or_pop[idx] + siquijor_pop[idx]
+            expected_r7_huc = adjustments[R7_PCODE][metric_key]
+            if old_r7 - legacy_r7_prov_sum == expected_r7_huc:
+                r7_pop[metric_key] += expected_r7_huc
+                huc_applied_r7.append(label)
+
+    return huc_applied_r6_nir, huc_applied_r7
 
 
 def to_multipolygon(geom):
@@ -321,10 +406,10 @@ def process_admin1(src_path: Path, dst_path: Path, geoms: dict, props: dict):
                         )
 
                     # Detect population schema from existing admin1 features (prefer PH06/PH07)
-                    feat_has_pop = any(k in feat_props for k in ("TOTAL_POPN", "TOTAL_POP", "HHOLD_POPN", "HHOLD_CNT"))
+                    feat_has_pop = any(k in feat_props for k in POPULATION_FIELD_NAMES)
                     if feat_has_pop:
                         has_admin1_pop = True
-                        if not detected_pop_schema or pcode in ("PH06", "PH07"):
+                        if not detected_pop_schema or pcode in (R6_PCODE, R7_PCODE):
                             if "TOTAL_POPN" in feat_props:
                                 total_pop_key = "TOTAL_POPN"
                                 pop_as_str = isinstance(feat_props["TOTAL_POPN"], str)
@@ -337,16 +422,16 @@ def process_admin1(src_path: Path, dst_path: Path, geoms: dict, props: dict):
                                 pop_as_str = isinstance(feat_props["HHOLD_CNT"], str)
                             detected_pop_schema = True
 
-                    if pcode in ("PH06", "PH07") and feat_has_pop:
+                    if pcode in (R6_PCODE, R7_PCODE) and feat_has_pop:
                         old_region_pops[pcode] = extract_province_population(feat_props)
 
-                    if pcode == "PH07":
+                    if pcode == R7_PCODE:
                         feat["geometry"] = mapping(r7_union)
                         feat_props["AREA_SQKM"] = float(r7_area_sqkm)
                         feat_props["Shape_Leng"] = float(r7_union.length)
                         feat_props["Shape_Area"] = float(r7_union.area)
                         feat_props["validOn"] = RA12000_DATE
-                    elif pcode == "PH06":
+                    elif pcode == R6_PCODE:
                         feat["geometry"] = mapping(r6_union)
                         feat_props["AREA_SQKM"] = float(r6_area_sqkm)
                         feat_props["Shape_Leng"] = float(r6_union.length)
@@ -362,9 +447,23 @@ def process_admin1(src_path: Path, dst_path: Path, geoms: dict, props: dict):
                 continue
 
     if has_admin1_pop and (nir_pop is None or r7_pop is None or r6_pop is None):
+        missing_by_region = []
+        for region_label, region_codes, region_pop in (
+            ("nir", NIR_PROVINCE_CODES, nir_pop),
+            ("r7", R7_REMAINING_CODES, r7_pop),
+            ("r6", R6_REMAINING_CODES, r6_pop),
+        ):
+            if region_pop is None:
+                missing_codes = [
+                    code
+                    for code in region_codes
+                    if code not in props or all(v is None for v in extract_province_population(props[code]))
+                ]
+                missing_by_region.append(f"{region_label}=[{', '.join(missing_codes)}]")
         raise ValueError(
             f"Source {src_path.name} contains population fields, but constituent province features are missing "
-            f"population data (nir={nir_pop is not None}, r7={r7_pop is not None}, r6={r6_pop is not None}). "
+            f"population data (nir={nir_pop is not None}, r7={r7_pop is not None}, r6={r6_pop is not None}; "
+            f"missing province codes: {'; '.join(missing_by_region)}). "
             "Refusing to write stale or missing regional population totals."
         )
 
@@ -392,64 +491,22 @@ def process_admin1(src_path: Path, dst_path: Path, geoms: dict, props: dict):
     }
 
     if nir_pop is not None and r7_pop is not None and r6_pop is not None:
-        # Conditionally add PSA 2020 HUC offsets only when legacy Regionbdry - Provincebdry sum matches
-        # the exact HUC delta (prevents dropping HUCs and prevents double-counting HUC-inclusive datasets).
-        if "PH06" in old_region_pops and "PH07" in old_region_pops:
-            neg_occ_pop = extract_province_population(props["PH06045"])
-            neg_or_pop = extract_province_population(props["PH07046"])
-            siquijor_pop = extract_province_population(props["PH07061"])
-
-            huc_applied_r6_nir: list[str] = []
-            huc_applied_r7: list[str] = []
-
-            for idx, (label, metric_key) in enumerate([
-                ("TotalPop", "total_pop"),
-                ("HouseholdPop", "hhold_pop"),
-                ("HouseholdCount", "hhold_cnt"),
-            ]):
-                old_r6 = old_region_pops["PH06"][idx]
-                if (
-                    old_r6 is not None
-                    and neg_occ_pop[idx] is not None
-                    and metric_key in r6_pop
-                    and metric_key in nir_pop
-                ):
-                    legacy_r6_prov_sum = r6_pop[metric_key] + neg_occ_pop[idx]
-                    expected_r6_nir_huc = (
-                        HUC_POPULATION_ADJUSTMENTS["PH06"][metric_key]
-                        + HUC_POPULATION_ADJUSTMENTS["PH18"][metric_key]
-                    )
-                    if old_r6 - legacy_r6_prov_sum == expected_r6_nir_huc:
-                        r6_pop[metric_key] += HUC_POPULATION_ADJUSTMENTS["PH06"][metric_key]
-                        nir_pop[metric_key] += HUC_POPULATION_ADJUSTMENTS["PH18"][metric_key]
-                        huc_applied_r6_nir.append(label)
-
-                old_r7 = old_region_pops["PH07"][idx]
-                if (
-                    old_r7 is not None
-                    and neg_or_pop[idx] is not None
-                    and siquijor_pop[idx] is not None
-                    and metric_key in r7_pop
-                ):
-                    legacy_r7_prov_sum = r7_pop[metric_key] + neg_or_pop[idx] + siquijor_pop[idx]
-                    expected_r7_huc = HUC_POPULATION_ADJUSTMENTS["PH07"][metric_key]
-                    if old_r7 - legacy_r7_prov_sum == expected_r7_huc:
-                        r7_pop[metric_key] += expected_r7_huc
-                        huc_applied_r7.append(label)
-
-            if huc_applied_r6_nir or huc_applied_r7:
-                print(
-                    "  Applied PSA 2020 HUC adjustments: "
-                    f"Bacolod -> PH18 & Iloilo -> PH06 ({', '.join(huc_applied_r6_nir) or 'none'}), "
-                    f"Cebu/Lapu-Lapu/Mandaue -> PH07 ({', '.join(huc_applied_r7) or 'none'})"
-                )
+        huc_applied_r6_nir, huc_applied_r7 = apply_huc_population_adjustments(
+            old_region_pops, props, r6_pop, r7_pop, nir_pop
+        )
+        if huc_applied_r6_nir or huc_applied_r7:
+            print(
+                f"  Applied PSA {CENSUS_CONFIG['census_year']} HUC adjustments: "
+                f"Bacolod -> {NIR_PCODE} & Iloilo -> {R6_PCODE} ({', '.join(huc_applied_r6_nir) or 'none'}), "
+                f"Cebu/Lapu-Lapu/Mandaue -> {R7_PCODE} ({', '.join(huc_applied_r7) or 'none'})"
+            )
 
         apply_pop_props(nir_props, nir_pop)
         for feat in feature_lines:
             pcode = feat["properties"].get("ADM1_PCODE")
-            if pcode == "PH07":
+            if pcode == R7_PCODE:
                 apply_pop_props(feat["properties"], r7_pop)
-            elif pcode == "PH06":
+            elif pcode == R6_PCODE:
                 apply_pop_props(feat["properties"], r6_pop)
 
         print(f"  Population schema: key={total_pop_key}, type={'str' if pop_as_str else 'int'}")
@@ -457,19 +514,15 @@ def process_admin1(src_path: Path, dst_path: Path, geoms: dict, props: dict):
         print(f"  Region VII pop: {r7_pop}")
         print(f"  Region VI pop:  {r6_pop}")
 
-        if "PH06" in old_region_pops and "PH07" in old_region_pops:
-            for idx, (label, metric_key) in enumerate([
-                ("TotalPop", "total_pop"),
-                ("HouseholdPop", "hhold_pop"),
-                ("HouseholdCount", "hhold_cnt"),
-            ]):
-                old_vals = (old_region_pops["PH06"][idx], old_region_pops["PH07"][idx])
+        if R6_PCODE in old_region_pops and R7_PCODE in old_region_pops:
+            for idx, (label, metric_key) in enumerate(POPULATION_METRICS):
+                old_vals = (old_region_pops[R6_PCODE][idx], old_region_pops[R7_PCODE][idx])
                 if all(v is not None for v in old_vals) and all(metric_key in d for d in (r6_pop, r7_pop, nir_pop)):
                     old_sum = sum(old_vals)
                     new_sum = r6_pop[metric_key] + r7_pop[metric_key] + nir_pop[metric_key]
                     diff = new_sum - old_sum
                     if diff == 0:
-                        print(f"  ✓ {label} conservation exact: {new_sum:,} (PH06+PH07+PH18 == old PH06+PH07)")
+                        print(f"  ✓ {label} conservation exact: {new_sum:,} ({R6_PCODE}+{R7_PCODE}+{NIR_PCODE} == old {R6_PCODE}+{R7_PCODE})")
                     else:
                         print(
                             f"  ⚠️  {label} conservation diff: old={old_sum:,}, new={new_sum:,}, diff={diff:+,} "
@@ -576,15 +629,15 @@ def validate_staged_files(staging_dir: Path, filenames: dict[int, str] | None = 
                 pcode = feat["properties"]["ADM1_PCODE"]
                 regions[pcode] = feat
     
-    require(len(regions) == 18, f"Expected 18 regions, found {len(regions)}")
-    require("PH18" in regions, "PH18 (NIR) missing from admin1!")
-    require("PH07" in regions, "PH07 missing from admin1!")
-    require("PH06" in regions, "PH06 missing from admin1!")
+    require(len(regions) == EXPECTED_TOTAL_REGION_COUNT, f"Expected {EXPECTED_TOTAL_REGION_COUNT} regions, found {len(regions)}")
+    require(NIR_PCODE in regions, f"{NIR_PCODE} (NIR) missing from admin1!")
+    require(R7_PCODE in regions, f"{R7_PCODE} missing from admin1!")
+    require(R6_PCODE in regions, f"{R6_PCODE} missing from admin1!")
     
     # Verify NIR geometry
-    nir_shape = shape(regions["PH18"]["geometry"])
+    nir_shape = shape(regions[NIR_PCODE]["geometry"])
     require(nir_shape.is_valid, "NIR geometry is invalid!")
-    print(f"  ✓ Admin 1 ({filenames[1]}): 18 regions verified. NIR geometry is valid ({nir_shape.geom_type}).")
+    print(f"  ✓ Admin 1 ({filenames[1]}): {EXPECTED_TOTAL_REGION_COUNT} regions verified. NIR geometry is valid ({nir_shape.geom_type}).")
 
     # Verify Admin 1 population metrics if dataset carries population attributes
     has_pop_dataset = any(
@@ -592,14 +645,14 @@ def validate_staged_files(staging_dir: Path, filenames: dict[int, str] | None = 
         for feat in regions.values()
     )
     if has_pop_dataset:
-        for code in ("PH06", "PH07", "PH18"):
+        for code in (R6_PCODE, R7_PCODE, NIR_PCODE):
             rprops = regions[code]["properties"]
             tp, hp, hc = extract_province_population(rprops)
             require(tp is not None and tp > 0, f"{code} missing or non-positive total population (TOTAL_POP/TOTAL_POPN)!")
             require(hp is not None and hp > 0, f"{code} missing or non-positive HHOLD_POPN!")
             require(hc is not None and hc > 0, f"{code} missing or non-positive HHOLD_CNT!")
         print(
-            "  ✓ Admin 1 population integrity verified for PH06, PH07, and PH18 "
+            f"  ✓ Admin 1 population integrity verified for {R6_PCODE}, {R7_PCODE}, and {NIR_PCODE} "
             "(TOTAL_POP/TOTAL_POPN, HHOLD_POPN, HHOLD_CNT > 0)."
         )
 
@@ -614,21 +667,24 @@ def validate_staged_files(staging_dir: Path, filenames: dict[int, str] | None = 
             if '"ADM2_PCODE"' in line:
                 for pcode in NIR_PROVINCE_CODES:
                     if f'"ADM2_PCODE": "{pcode}"' in line or f'"ADM2_PCODE":"{pcode}"' in line:
-                        require(f'"ADM1_PCODE": "{NIR_PCODE}"' in line, f"{pcode} did not have ADM1_PCODE: PH18")
+                        require(f'"ADM1_PCODE": "{NIR_PCODE}"' in line, f"{pcode} did not have ADM1_PCODE: {NIR_PCODE}")
                         nir_provs.append(pcode)
                 for pcode in R7_REMAINING_CODES:
                     if f'"ADM2_PCODE": "{pcode}"' in line or f'"ADM2_PCODE":"{pcode}"' in line:
-                        require('"ADM1_PCODE": "PH07"' in line, f"{pcode} did not have ADM1_PCODE: PH07")
+                        require(f'"ADM1_PCODE": "{R7_PCODE}"' in line, f"{pcode} did not have ADM1_PCODE: {R7_PCODE}")
                         r7_provs.append(pcode)
                 for pcode in R6_REMAINING_CODES:
                     if f'"ADM2_PCODE": "{pcode}"' in line or f'"ADM2_PCODE":"{pcode}"' in line:
-                        require('"ADM1_PCODE": "PH06"' in line, f"{pcode} did not have ADM1_PCODE: PH06")
+                        require(f'"ADM1_PCODE": "{R6_PCODE}"' in line, f"{pcode} did not have ADM1_PCODE: {R6_PCODE}")
                         r6_provs.append(pcode)
                         
-    require(len(nir_provs) == 3, f"Expected 3 NIR provinces, found {len(nir_provs)}")
-    require(len(r7_provs) == 2, f"Expected 2 Region VII provinces, found {len(r7_provs)}")
-    require(len(r6_provs) == 5, f"Expected 5 Region VI provinces, found {len(r6_provs)}")
-    print(f"  ✓ Admin 2 ({filenames[2]}): Province distribution verified (NIR: 3, Region VII: 2, Region VI: 5).")
+    expected_nir_provs = len(NIR_PROVINCE_CODES)
+    expected_r7_provs = len(R7_REMAINING_CODES)
+    expected_r6_provs = len(R6_REMAINING_CODES)
+    require(len(nir_provs) == expected_nir_provs, f"Expected {expected_nir_provs} NIR provinces, found {len(nir_provs)}")
+    require(len(r7_provs) == expected_r7_provs, f"Expected {expected_r7_provs} Region VII provinces, found {len(r7_provs)}")
+    require(len(r6_provs) == expected_r6_provs, f"Expected {expected_r6_provs} Region VI provinces, found {len(r6_provs)}")
+    print(f"  ✓ Admin 2 ({filenames[2]}): Province distribution verified (NIR: {expected_nir_provs}, Region VII: {expected_r7_provs}, Region VI: {expected_r6_provs}).")
 
     # 3. Admin 3 Validation
     a3_path = staging_dir / filenames[3]

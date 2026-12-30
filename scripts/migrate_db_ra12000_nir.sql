@@ -28,8 +28,34 @@ SET LOCAL search_path = public, extensions;
 
 DO $$
 DECLARE
-    -- Candidate deterministic UUID for NIR
-    v_nir_id_candidate UUID := '018f7000-0000-7000-8000-000000000018'::uuid;
+    -- ==========================================================================
+    -- Constants & PSA 2020 CPH Configuration
+    -- Keep HUC baselines and adjustments in sync with CENSUS_CONFIG in
+    -- scripts/transform_geojson_ra12000.py.
+    -- ==========================================================================
+    c_nir_id_candidate         CONSTANT UUID    := '018f7000-0000-7000-8000-000000000018'::uuid;
+    c_system_user              CONSTANT TEXT    := 'System';
+    c_expected_nir_prov_count  CONSTANT INTEGER := 3;
+    c_expected_r7_prov_count   CONSTANT INTEGER := 2;
+    c_expected_r6_prov_count   CONSTANT INTEGER := 5;
+
+    -- PSA 2020 CPH provincial TotalPopulation baselines where HUCs are excluded
+    c_baseline_neg_occ_pop     CONSTANT INTEGER := 2623172;  -- Negros Occidental (excludes Bacolod City)
+    c_baseline_iloilo_pop      CONSTANT INTEGER := 2051899;  -- Iloilo (excludes Iloilo City)
+    c_baseline_cebu_pop        CONSTANT INTEGER := 3325385;  -- Cebu (excludes Cebu, Lapu-Lapu, Mandaue Cities)
+
+    -- Official PSA 2020 CPH Highly Urbanized City (HUC) population adjustments
+    c_huc_nir_total_pop        CONSTANT INTEGER := 600783;   -- Bacolod City
+    c_huc_nir_hhold_pop        CONSTANT INTEGER := 597615;
+    c_huc_nir_hhold_cnt        CONSTANT INTEGER := 142936;
+    c_huc_r6_total_pop         CONSTANT INTEGER := 457626;   -- Iloilo City
+    c_huc_r6_hhold_pop         CONSTANT INTEGER := 455287;
+    c_huc_r6_hhold_cnt         CONSTANT INTEGER := 104313;
+    c_huc_r7_total_pop         CONSTANT INTEGER := 1825889;  -- Cebu + Lapu-Lapu + Mandaue Cities
+    c_huc_r7_hhold_pop         CONSTANT INTEGER := 1814349;
+    c_huc_r7_hhold_cnt         CONSTANT INTEGER := 471314;
+
+    -- Working variables
     v_nir_id UUID;
     v_r7_id UUID;
     v_r6_id UUID;
@@ -38,10 +64,6 @@ DECLARE
     v_r6_prov_count INTEGER;
     v_updated_count INTEGER;
     v_now TIMESTAMPTZ := clock_timestamp();
-    v_system_user TEXT := 'System';
-    -- PSA 2020 CPH Highly Urbanized City (HUC) reconciliation
-    -- PSA excludes HUCs from provincial rows in Provincebdry.geojson, so we conditionally add them
-    -- back to regional totals only when province rows match the HUC-excluded PSA 2020 baseline.
     v_neg_occ_pop INTEGER;
     v_iloilo_pop INTEGER;
     v_cebu_pop INTEGER;
@@ -76,8 +98,8 @@ BEGIN
     WHERE "Code" IN ('PH06045', 'PH07046', 'PH07061')
       AND NOT "IsDeleted"
       AND "Boundaries" IS NOT NULL;
-    IF v_nir_prov_count <> 3 THEN
-        RAISE EXCEPTION 'Expected 3 active NIR provinces with non-null boundaries (PH06045, PH07046, PH07061), found %.', v_nir_prov_count;
+    IF v_nir_prov_count <> c_expected_nir_prov_count THEN
+        RAISE EXCEPTION 'Expected % active NIR provinces with non-null boundaries (PH06045, PH07046, PH07061), found %.', c_expected_nir_prov_count, v_nir_prov_count;
     END IF;
 
     SELECT COUNT(*) INTO v_r7_prov_count
@@ -85,8 +107,8 @@ BEGIN
     WHERE "Code" IN ('PH07012', 'PH07022')
       AND NOT "IsDeleted"
       AND "Boundaries" IS NOT NULL;
-    IF v_r7_prov_count <> 2 THEN
-        RAISE EXCEPTION 'Expected 2 active Region VII provinces with non-null boundaries (PH07012, PH07022), found %.', v_r7_prov_count;
+    IF v_r7_prov_count <> c_expected_r7_prov_count THEN
+        RAISE EXCEPTION 'Expected % active Region VII provinces with non-null boundaries (PH07012, PH07022), found %.', c_expected_r7_prov_count, v_r7_prov_count;
     END IF;
 
     SELECT COUNT(*) INTO v_r6_prov_count
@@ -95,8 +117,8 @@ BEGIN
       AND "Code" NOT IN ('PH06045')
       AND NOT "IsDeleted"
       AND "Boundaries" IS NOT NULL;
-    IF v_r6_prov_count <> 5 THEN
-        RAISE EXCEPTION 'Expected 5 remaining active Region VI provinces with non-null boundaries, found %.', v_r6_prov_count;
+    IF v_r6_prov_count <> c_expected_r6_prov_count THEN
+        RAISE EXCEPTION 'Expected % remaining active Region VI provinces with non-null boundaries, found %.', c_expected_r6_prov_count, v_r6_prov_count;
     END IF;
 
     -- Detect PSA 2020 HUC-excluded province baselines to prevent dropping or double-counting HUCs
@@ -104,25 +126,25 @@ BEGIN
     SELECT "TotalPopulation" INTO v_iloilo_pop  FROM "Provinces" WHERE "Code" = 'PH06030' AND NOT "IsDeleted" LIMIT 1;
     SELECT "TotalPopulation" INTO v_cebu_pop    FROM "Provinces" WHERE "Code" = 'PH07022' AND NOT "IsDeleted" LIMIT 1;
 
-    IF v_neg_occ_pop = 2623172 THEN
+    IF v_neg_occ_pop = c_baseline_neg_occ_pop THEN
         -- Bacolod City (HUC -> NIR / PH18)
-        v_nir_huc_pop   := 600783;
-        v_nir_huc_hhpop := 597615;
-        v_nir_huc_hhcnt := 142936;
+        v_nir_huc_pop   := c_huc_nir_total_pop;
+        v_nir_huc_hhpop := c_huc_nir_hhold_pop;
+        v_nir_huc_hhcnt := c_huc_nir_hhold_cnt;
     END IF;
 
-    IF v_iloilo_pop = 2051899 THEN
+    IF v_iloilo_pop = c_baseline_iloilo_pop THEN
         -- Iloilo City (HUC -> Region VI / PH06)
-        v_r6_huc_pop   := 457626;
-        v_r6_huc_hhpop := 455287;
-        v_r6_huc_hhcnt := 104313;
+        v_r6_huc_pop   := c_huc_r6_total_pop;
+        v_r6_huc_hhpop := c_huc_r6_hhold_pop;
+        v_r6_huc_hhcnt := c_huc_r6_hhold_cnt;
     END IF;
 
-    IF v_cebu_pop = 3325385 THEN
+    IF v_cebu_pop = c_baseline_cebu_pop THEN
         -- Cebu City + Lapu-Lapu City + Mandaue City (HUCs -> Region VII / PH07)
-        v_r7_huc_pop   := 1825889;
-        v_r7_huc_hhpop := 1814349;
-        v_r7_huc_hhcnt := 471314;
+        v_r7_huc_pop   := c_huc_r7_total_pop;
+        v_r7_huc_hhpop := c_huc_r7_hhold_pop;
+        v_r7_huc_hhcnt := c_huc_r7_hhold_cnt;
     END IF;
 
     RAISE NOTICE 'PSA 2020 HUC offsets applied -> NIR (Bacolod): pop=%, hhpop=%, hhcnt=% | R6 (Iloilo): pop=%, hhpop=%, hhcnt=% | R7 (Cebu/Lapu-Lapu/Mandaue): pop=%, hhpop=%, hhcnt=%',
@@ -136,11 +158,11 @@ BEGIN
     -- 1. Insert or update NIR in Regions table using PostGIS union of its constituent provinces
     IF v_nir_id IS NULL THEN
         -- Collision check: ensure candidate UUID does not collide with an existing row in Regions
-        IF EXISTS (SELECT 1 FROM "Regions" WHERE "Id" = v_nir_id_candidate) THEN
+        IF EXISTS (SELECT 1 FROM "Regions" WHERE "Id" = c_nir_id_candidate) THEN
             v_nir_id := gen_random_uuid();
-            RAISE NOTICE 'Candidate UUID % already in use; generated dynamic UUID: %', v_nir_id_candidate, v_nir_id;
+            RAISE NOTICE 'Candidate UUID % already in use; generated dynamic UUID: %', c_nir_id_candidate, v_nir_id;
         ELSE
-            v_nir_id := v_nir_id_candidate;
+            v_nir_id := c_nir_id_candidate;
         END IF;
 
         INSERT INTO "Regions" (
@@ -162,9 +184,9 @@ BEGIN
             ST_Centroid(ST_Union(p."Boundaries")),
             FALSE,
             v_now,
-            v_system_user,
+            c_system_user,
             v_now,
-            v_system_user
+            c_system_user
         FROM "Provinces" p
         WHERE p."Code" IN ('PH06045', 'PH07046', 'PH07061')
           AND NOT p."IsDeleted";
@@ -180,7 +202,7 @@ BEGIN
             "Boundaries" = sub.new_geom,
             "Center" = ST_Centroid(sub.new_geom),
             "UpdatedAt" = v_now,
-            "UpdatedBy" = v_system_user
+            "UpdatedBy" = c_system_user
         FROM (
             SELECT
                 COALESCE(SUM(p."Area"), 0) AS total_area,
@@ -201,16 +223,16 @@ BEGIN
     UPDATE "Provinces"
     SET "RegionId" = v_nir_id,
         "UpdatedAt" = v_now,
-        "UpdatedBy" = v_system_user
+        "UpdatedBy" = c_system_user
     WHERE "Code" IN ('PH06045', 'PH07046', 'PH07061')
       AND NOT "IsDeleted";
 
     GET DIAGNOSTICS v_updated_count = ROW_COUNT;
-    IF v_updated_count <> 3 THEN
-        RAISE EXCEPTION 'Expected to update 3 provinces to NIR, updated %.', v_updated_count;
+    IF v_updated_count <> c_expected_nir_prov_count THEN
+        RAISE EXCEPTION 'Expected to update % provinces to NIR, updated %.', c_expected_nir_prov_count, v_updated_count;
     END IF;
     
-    RAISE NOTICE 'Updated 3 provinces (Negros Occidental, Negros Oriental, Siquijor) to Region NIR.';
+    RAISE NOTICE 'Updated % provinces (Negros Occidental, Negros Oriental, Siquijor) to Region NIR.', c_expected_nir_prov_count;
 
     -- 3. Update Region VII (Central Visayas) - Now only Cebu and Bohol (+ HUCs if excluded from Cebu row)
     UPDATE "Regions" r
@@ -222,7 +244,7 @@ BEGIN
         "Boundaries" = sub.new_geom,
         "Center" = ST_Centroid(sub.new_geom),
         "UpdatedAt" = v_now,
-        "UpdatedBy" = v_system_user
+        "UpdatedBy" = c_system_user
     FROM (
         SELECT 
             COALESCE(SUM(p."Area"), 0) AS total_area,
@@ -248,7 +270,7 @@ BEGIN
         "Boundaries" = sub.new_geom,
         "Center" = ST_Centroid(sub.new_geom),
         "UpdatedAt" = v_now,
-        "UpdatedBy" = v_system_user
+        "UpdatedBy" = c_system_user
     FROM (
         SELECT 
             COALESCE(SUM(p."Area"), 0) AS total_area,
