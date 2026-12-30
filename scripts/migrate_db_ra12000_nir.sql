@@ -39,6 +39,21 @@ DECLARE
     v_updated_count INTEGER;
     v_now TIMESTAMPTZ := clock_timestamp();
     v_system_user TEXT := 'System';
+    -- PSA 2020 CPH Highly Urbanized City (HUC) reconciliation
+    -- PSA excludes HUCs from provincial rows in Provincebdry.geojson, so we conditionally add them
+    -- back to regional totals only when province rows match the HUC-excluded PSA 2020 baseline.
+    v_neg_occ_pop INTEGER;
+    v_iloilo_pop INTEGER;
+    v_cebu_pop INTEGER;
+    v_nir_huc_pop INTEGER := 0;
+    v_nir_huc_hhpop INTEGER := 0;
+    v_nir_huc_hhcnt INTEGER := 0;
+    v_r6_huc_pop INTEGER := 0;
+    v_r6_huc_hhpop INTEGER := 0;
+    v_r6_huc_hhcnt INTEGER := 0;
+    v_r7_huc_pop INTEGER := 0;
+    v_r7_huc_hhpop INTEGER := 0;
+    v_r7_huc_hhcnt INTEGER := 0;
 BEGIN
     -- Verify PostGIS extension is active
     IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'postgis') THEN
@@ -84,10 +99,41 @@ BEGIN
         RAISE EXCEPTION 'Expected 5 remaining active Region VI provinces with non-null boundaries, found %.', v_r6_prov_count;
     END IF;
 
+    -- Detect PSA 2020 HUC-excluded province baselines to prevent dropping or double-counting HUCs
+    SELECT "TotalPopulation" INTO v_neg_occ_pop FROM "Provinces" WHERE "Code" = 'PH06045' AND NOT "IsDeleted" LIMIT 1;
+    SELECT "TotalPopulation" INTO v_iloilo_pop  FROM "Provinces" WHERE "Code" = 'PH06030' AND NOT "IsDeleted" LIMIT 1;
+    SELECT "TotalPopulation" INTO v_cebu_pop    FROM "Provinces" WHERE "Code" = 'PH07022' AND NOT "IsDeleted" LIMIT 1;
+
+    IF v_neg_occ_pop = 2623172 THEN
+        -- Bacolod City (HUC -> NIR / PH18)
+        v_nir_huc_pop   := 600783;
+        v_nir_huc_hhpop := 597615;
+        v_nir_huc_hhcnt := 142936;
+    END IF;
+
+    IF v_iloilo_pop = 2051899 THEN
+        -- Iloilo City (HUC -> Region VI / PH06)
+        v_r6_huc_pop   := 457626;
+        v_r6_huc_hhpop := 455287;
+        v_r6_huc_hhcnt := 104313;
+    END IF;
+
+    IF v_cebu_pop = 3325385 THEN
+        -- Cebu City + Lapu-Lapu City + Mandaue City (HUCs -> Region VII / PH07)
+        v_r7_huc_pop   := 1825889;
+        v_r7_huc_hhpop := 1814349;
+        v_r7_huc_hhcnt := 471314;
+    END IF;
+
+    RAISE NOTICE 'PSA 2020 HUC offsets applied -> NIR (Bacolod): pop=%, hhpop=%, hhcnt=% | R6 (Iloilo): pop=%, hhpop=%, hhcnt=% | R7 (Cebu/Lapu-Lapu/Mandaue): pop=%, hhpop=%, hhcnt=%',
+        v_nir_huc_pop, v_nir_huc_hhpop, v_nir_huc_hhcnt,
+        v_r6_huc_pop, v_r6_huc_hhpop, v_r6_huc_hhcnt,
+        v_r7_huc_pop, v_r7_huc_hhpop, v_r7_huc_hhcnt;
+
     -- Check if NIR already exists by code
     SELECT "Id" INTO v_nir_id FROM "Regions" WHERE "Code" = 'PH18' AND NOT "IsDeleted" LIMIT 1;
 
-    -- 1. Insert NIR into Regions table using PostGIS union of its constituent provinces
+    -- 1. Insert or update NIR in Regions table using PostGIS union of its constituent provinces
     IF v_nir_id IS NULL THEN
         -- Collision check: ensure candidate UUID does not collide with an existing row in Regions
         IF EXISTS (SELECT 1 FROM "Regions" WHERE "Id" = v_nir_id_candidate) THEN
@@ -109,9 +155,9 @@ BEGIN
             'PH18',
             'Created under Republic Act No. 12000',
             COALESCE(SUM(p."Area"), 0),
-            COALESCE(SUM(p."TotalPopulation"), 0),
-            COALESCE(SUM(p."HouseholdPopulation"), 0),
-            COALESCE(SUM(p."HouseholdCount"), 0),
+            COALESCE(SUM(p."TotalPopulation"), 0) + v_nir_huc_pop,
+            COALESCE(SUM(p."HouseholdPopulation"), 0) + v_nir_huc_hhpop,
+            COALESCE(SUM(p."HouseholdCount"), 0) + v_nir_huc_hhcnt,
             ST_Multi(ST_Union(p."Boundaries")),
             ST_Centroid(ST_Union(p."Boundaries")),
             FALSE,
@@ -125,7 +171,30 @@ BEGIN
         
         RAISE NOTICE 'Inserted NIR (PH18) with ID: %', v_nir_id;
     ELSE
-        RAISE NOTICE 'NIR (PH18) already exists with ID: %', v_nir_id;
+        UPDATE "Regions" r
+        SET
+            "Area" = sub.total_area,
+            "TotalPopulation" = sub.total_pop + v_nir_huc_pop,
+            "HouseholdPopulation" = sub.hhold_pop + v_nir_huc_hhpop,
+            "HouseholdCount" = sub.hhold_cnt + v_nir_huc_hhcnt,
+            "Boundaries" = sub.new_geom,
+            "Center" = ST_Centroid(sub.new_geom),
+            "UpdatedAt" = v_now,
+            "UpdatedBy" = v_system_user
+        FROM (
+            SELECT
+                COALESCE(SUM(p."Area"), 0) AS total_area,
+                COALESCE(SUM(p."TotalPopulation"), 0) AS total_pop,
+                COALESCE(SUM(p."HouseholdPopulation"), 0) AS hhold_pop,
+                COALESCE(SUM(p."HouseholdCount"), 0) AS hhold_cnt,
+                ST_Multi(ST_Union(p."Boundaries")) AS new_geom
+            FROM "Provinces" p
+            WHERE p."Code" IN ('PH06045', 'PH07046', 'PH07061')
+              AND NOT p."IsDeleted"
+        ) sub
+        WHERE r."Id" = v_nir_id;
+
+        RAISE NOTICE 'Updated existing NIR (PH18) boundary and metrics (ID: %).', v_nir_id;
     END IF;
 
     -- 2. Update Provinces: Point Negros Occidental, Negros Oriental, and Siquijor to NIR
@@ -143,13 +212,13 @@ BEGIN
     
     RAISE NOTICE 'Updated 3 provinces (Negros Occidental, Negros Oriental, Siquijor) to Region NIR.';
 
-    -- 3. Update Region VII (Central Visayas) - Now only Cebu and Bohol
+    -- 3. Update Region VII (Central Visayas) - Now only Cebu and Bohol (+ HUCs if excluded from Cebu row)
     UPDATE "Regions" r
     SET 
         "Area" = sub.total_area,
-        "TotalPopulation" = sub.total_pop,
-        "HouseholdPopulation" = sub.hhold_pop,
-        "HouseholdCount" = sub.hhold_cnt,
+        "TotalPopulation" = sub.total_pop + v_r7_huc_pop,
+        "HouseholdPopulation" = sub.hhold_pop + v_r7_huc_hhpop,
+        "HouseholdCount" = sub.hhold_cnt + v_r7_huc_hhcnt,
         "Boundaries" = sub.new_geom,
         "Center" = ST_Centroid(sub.new_geom),
         "UpdatedAt" = v_now,
@@ -169,13 +238,13 @@ BEGIN
     
     RAISE NOTICE 'Updated Region VII boundary and metrics (Bohol, Cebu).';
 
-    -- 4. Update Region VI (Western Visayas) - Excluding Negros Occidental
+    -- 4. Update Region VI (Western Visayas) - Excluding Negros Occidental (+ Iloilo City HUC if excluded from Iloilo row)
     UPDATE "Regions" r
     SET 
         "Area" = sub.total_area,
-        "TotalPopulation" = sub.total_pop,
-        "HouseholdPopulation" = sub.hhold_pop,
-        "HouseholdCount" = sub.hhold_cnt,
+        "TotalPopulation" = sub.total_pop + v_r6_huc_pop,
+        "HouseholdPopulation" = sub.hhold_pop + v_r6_huc_hhpop,
+        "HouseholdCount" = sub.hhold_cnt + v_r6_huc_hhcnt,
         "Boundaries" = sub.new_geom,
         "Center" = ST_Centroid(sub.new_geom),
         "UpdatedAt" = v_now,
@@ -226,3 +295,11 @@ WHERE r."Code" IN ('PH06', 'PH07', 'PH18')
   AND NOT r."IsDeleted"
 GROUP BY r."Code", r."Name"
 ORDER BY r."Code";
+
+-- 4. Verify PSA 2020 population totals including HUCs
+--    Expected TotalPopulation: PH06 = 4,730,768 | PH07 = 6,545,603 | PH18 = 4,760,340 (Sum = 16,036,711)
+SELECT "Code", "Name", "TotalPopulation", "HouseholdPopulation", "HouseholdCount"
+FROM "Regions"
+WHERE "Code" IN ('PH06', 'PH07', 'PH18')
+  AND NOT "IsDeleted"
+ORDER BY "Code";
