@@ -389,6 +389,34 @@ class TestSqlConstantParity(unittest.TestCase):
         }
         self.assertEqual(sql_constants, expected)
 
+    def test_sql_migration_wraps_mutations_in_explicit_transaction(self):
+        sql_path = SCRIPTS_DIR / "migrate_db_ra12000_nir.sql"
+        sql_text = sql_path.read_text(encoding="utf-8")
+
+        begin_matches = list(re.finditer(r"^BEGIN;\s*$", sql_text, re.MULTILINE))
+        commit_matches = list(re.finditer(r"^COMMIT;\s*$", sql_text, re.MULTILINE))
+
+        self.assertEqual(len(begin_matches), 1, "Expected exactly one top-level BEGIN; statement")
+        self.assertEqual(len(commit_matches), 1, "Expected exactly one top-level COMMIT; statement")
+
+        begin_pos = begin_matches[0].start()
+        commit_pos = commit_matches[0].start()
+        self.assertLess(begin_pos, commit_pos, "BEGIN; must precede COMMIT;")
+
+        mutations = list(re.finditer(r"\b(?:INSERT\s+INTO|UPDATE)\b", sql_text))
+        self.assertGreater(len(mutations), 0, "Expected at least one INSERT/UPDATE statement")
+        for match in mutations:
+            self.assertGreater(
+                match.start(),
+                begin_pos,
+                f"Mutation '{match.group(0)}' at offset {match.start()} appears before BEGIN;",
+            )
+            self.assertLess(
+                match.start(),
+                commit_pos,
+                f"Mutation '{match.group(0)}' at offset {match.start()} appears after COMMIT;",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

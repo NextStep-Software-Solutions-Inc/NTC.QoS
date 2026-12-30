@@ -11,6 +11,12 @@
 -- Review and update UserRegion access assignments for NIR (PH18), as users
 -- previously scoped to Region VI or Region VII will lose regional access to
 -- Negros Occidental, Negros Oriental, and Siquijor until NIR access is granted.
+--
+-- Execution Note (Transaction Safety):
+-- All mutating statements below are wrapped in an explicit BEGIN; ... COMMIT;
+-- transaction block so partial failures roll back cleanly. When running via psql,
+-- pass ON_ERROR_STOP=1 so any failure halts before the verification queries run:
+--   psql -v ON_ERROR_STOP=1 -f scripts/migrate_db_ra12000_nir.sql
 -- ==============================================================================
 
 -- Ensure PostGIS extension is enabled before executing spatial operations

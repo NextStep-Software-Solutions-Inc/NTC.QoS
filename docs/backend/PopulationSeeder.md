@@ -161,8 +161,23 @@ Because the QoS backend schema is relational (`Barangays` $\to$ `Municipalities`
 
 * **Database Migration**: [`scripts/migrate_db_ra12000_nir.sql`](../../scripts/migrate_db_ra12000_nir.sql)
   * Idempotent SQL script that creates NIR (`PH18`), updates the 3 province foreign keys, and uses PostGIS `ST_Union` to recalculate Region VI, VII, and NIR boundaries and demographic metrics atomically.
+  * All mutating statements execute inside an explicit `BEGIN; ... COMMIT;` transaction block so partial failures roll back cleanly. When running via `psql`, use `ON_ERROR_STOP=1` so errors halt execution before the verification queries run:
+    ```bash
+    psql -v ON_ERROR_STOP=1 -f scripts/migrate_db_ra12000_nir.sql
+    ```
 * **GeoJSON Transformation Pipeline**: [`scripts/transform_geojson_ra12000.py`](../../scripts/transform_geojson_ra12000.py)
-  * Generates updated GeoJSON boundary files (`admin1` to `admin4`) with Shapely geometry unions and PCODE reassignments for seeder synchronization.
+  * Generates updated GeoJSON boundary files with Shapely geometry unions, HUC population reconciliation, and PCODE reassignments for seeder synchronization.
+  * **Alternative Filename Conventions (`--naming`)**:
+    * `--naming auto` *(default)*: Selects Cloud Blob Storage `*bdry.geojson` filenames when `Regionbdry.geojson` exists and `admin1.geojson` does not; otherwise falls back to legacy `admin1.geojson`–`admin4.geojson`.
+    * `--naming blob`: Forces Cloud Blob Storage naming (`Regionbdry.geojson`, `Provincebdry.geojson`, `Municipalitybdry.geojson`, `Barangaybdry.geojson`). Recommended when transforming downloaded `seeds/boundaries/` assets or directories that contain both naming sets.
+    * `--naming admin`: Forces legacy `admin1.geojson`–`admin4.geojson` naming.
+    ```bash
+    # Cloud Blob Storage (*bdry.geojson) naming
+    python scripts/transform_geojson_ra12000.py --api-dir ./boundaries --naming blob
+
+    # Legacy admin1-4.geojson naming
+    python scripts/transform_geojson_ra12000.py --api-dir ./NTC.QoS.API --naming admin
+    ```
 * **Staged GeoJSON Applicator**: [`scripts/apply_staged_geojson.py`](../../scripts/apply_staged_geojson.py)
   * Stages transformed files with pre-migration backups (`.bak_pre_ra12000`) and dry-run simulation support.
 

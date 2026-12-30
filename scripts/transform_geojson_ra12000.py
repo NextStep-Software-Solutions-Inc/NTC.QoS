@@ -15,15 +15,13 @@ Resulting Regions:
 - NIR (PH18): Negros Occidental, Negros Oriental, Siquijor (3 provinces)
 """
 
-import os
-import sys
-import json
-import time
-import shutil
 import argparse
+import json
 import re
+import time
 from pathlib import Path
-from shapely.geometry import shape, mapping, MultiPolygon, Polygon
+
+from shapely.geometry import MultiPolygon, Polygon, mapping, shape
 from shapely.ops import unary_union
 
 # Target constants
